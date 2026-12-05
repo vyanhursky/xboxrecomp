@@ -7,14 +7,21 @@ typedef void (*recomp_func_t)(void);
 recomp_func_t recomp_lookup(uint32_t va) { (void)va; return NULL; }
 recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
 
-static HANDLE ready;
-static volatile LONG count, woken;
+extern LONG xbox_Nv2aProgressParkedForTest(void);
+static volatile LONG woken;
 static uint32_t epoch;
 static DWORD WINAPI waiter(void *unused)
 {
     (void)unused;
-    if (InterlockedIncrement(&count) == 2) SetEvent(ready);
-    if (xbox_Nv2aProgressWait(epoch, 1000)) InterlockedIncrement(&woken);
+#ifndef _WIN32
+    guest_turn_join();
+#endif
+    int changed = xbox_Nv2aProgressWait(epoch, 10000);
+#ifndef _WIN32
+    /* Both waiters could park on the one guest CPU, and each got it back. */
+    if (!guest_turn_leave()) changed = 0;
+#endif
+    if (changed) InterlockedIncrement(&woken);
     return 0;
 }
 
@@ -37,18 +44,17 @@ int main(void)
     QueryPerformanceCounter(&b);
     if ((double)(b.QuadPart - a.QuadPart) / frequency.QuadPart > 0.5 ||
         (double)(b.QuadPart - a.QuadPart) / frequency.QuadPart < 0.005) failures++;
-    ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     threads[0] = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
     threads[1] = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
-    if (WaitForSingleObject(ready, 1000) != WAIT_OBJECT_0) failures++;
-    Sleep(10);
+    for (i = 0; i < 1000 && xbox_Nv2aProgressParkedForTest() != 2; ++i)
+        Sleep(1);
+    if (xbox_Nv2aProgressParkedForTest() != 2) return 1;
     xbox_Nv2aProgressNotify();
     for (i = 0; i < 2; i++) {
         if (WaitForSingleObject(threads[i], 2000) != WAIT_OBJECT_0) failures++;
         CloseHandle(threads[i]);
     }
     if (woken != 2) failures++;
-    CloseHandle(ready);
     printf("nv2a_progress: %d FAILURE(S)\n", failures);
     return failures ? 1 : 0;
 }
