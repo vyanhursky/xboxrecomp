@@ -230,11 +230,57 @@ int main(void)
     temp_root(root,sizeof root); assert(make_dir(root));
     _putenv_s("RECOMP_TEXTURE_DUMP_DIR",""); _putenv_s("RECOMP_TEXTURE_PACKS","");
     initialize();
+    assert(!texture_pack_compositor("unit-compositor-v1") && !texture_pack_compositor(NULL));
 #if defined(_WIN32)
     assert(SUCCEEDED(CoInitializeEx(NULL,COINIT_MULTITHREADED)));
     assert(SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory,NULL,CLSCTX_INPROC_SERVER,&IID_IWICImagingFactory,(void **)&g_wic)));
 #endif
     snprintf(path,sizeof path,"%s/alpha.png",root); assert(write_png(path,pixel,2,2));
+    {
+        /* CPU composition lookup uses the last enabled entry, preserves all
+         * channels, rejects nonuniform shapes/misses without touching the GPU. */
+        PackEntry entries[2]={{0}}; uint32_t w=99,h=99; uint8_t *decoded;
+        assert(!g_count && !g_entries);
+        strcpy(entries[0].id,id); strcpy(entries[1].id,id);
+        strcpy(entries[0].path,"missing.png"); strcpy(entries[1].path,path);
+        g_entries=entries;g_count=2;
+        decoded=texture_pack_source_png(id,1,1,&w,&h);
+        assert(decoded && w==2 && h==2 && !memcmp(decoded,pixel,16));free(decoded);
+        assert(!texture_pack_source_png(id,1,2,&w,&h) && !w && !h);
+        assert(!texture_pack_source_png("0000000000000000000000000000000000000000000000000000000000000000",1,1,&w,&h));
+        assert(!texture_pack_source_png("../bad",1,1,&w,&h));
+        assert(!texture_pack_source_png(id,0,1,&w,&h));
+        strcpy(entries[1].path,"missing.png");
+        assert(!texture_pack_source_png(id,1,1,&w,&h));
+        {
+            uint8_t large[2049*3*4]={0};int retry=0;
+            snprintf(entries[1].path,sizeof entries[1].path,"%s/oversized-source.png",root);
+            assert(write_png(entries[1].path,large,2049,3));
+            decoded=read_png(entries[1].path,&w,&h,&retry);
+            assert(decoded && w==2049 && h==3);free(decoded);
+            assert(!texture_pack_source_png(id,683,1,&w,&h) && !w && !h);
+            remove_file(entries[1].path);
+        }
+        {
+            /* The CPU API promises PNG, rather than any WIC-supported image
+             * whose filename happens to have that suffix. */
+            uint8_t bmp[70]={0};int retry=0;
+            bmp[0]='B';bmp[1]='M';put32(bmp+2,70);put32(bmp+10,54);put32(bmp+14,40);
+            put32(bmp+18,2);put32(bmp+22,2);bmp[26]=1;bmp[28]=24;put32(bmp+34,16);
+            snprintf(entries[1].path,sizeof entries[1].path,"%s/wrong-codec.png",root);
+            file=fopen(entries[1].path,"wb");assert(file);assert(fwrite(bmp,1,sizeof bmp,file)==sizeof bmp);fclose(file);
+#if defined(_WIN32)
+            decoded=read_png(entries[1].path,&w,&h,&retry);
+            assert(decoded && w==2 && h==2);free(decoded); /* Existing GPU policy. */
+#else
+            (void)retry;
+#endif
+            assert(!texture_pack_source_png(id,1,1,&w,&h) && !w && !h);
+            remove_file(entries[1].path);
+        }
+        assert(!creates && !destroys && !g_resident && !g_memory_count);
+        g_entries=NULL;g_count=0;
+    }
     source=(RecompTextureSource){1,6,2,2,2,pixel,16,0,0,0,NULL,0};
     snprintf(entry.path,sizeof entry.path,"%s",path);
     assert(upload_png(&device,&entry,&source));
@@ -309,13 +355,14 @@ int main(void)
             snprintf(manifest,sizeof manifest,"%s/manifest.ini",path);
             memcpy(pack_id,id,65); pack_id[0]="0123456789abcdef"[i];
             file=fopen(manifest,"wb"); assert(file);
-            fprintf(file,"[pack]\nschema=1\n[textures]\n%s=textures/p%u.png\n",pack_id,i); fclose(file);
+            fprintf(file,"[pack]\nschema=1\n%s[textures]\n%s=textures/p%u.png\n",i?"":"compositor=unit-compositor-v1\n",pack_id,i); fclose(file);
             if(i) strcat(list,";");
             strcat(list,name);
         }
         assert(strlen(list)>256);
         g_count=0; g_errors=0; read_packs(root,list);
         assert(g_count==count && g_errors==0);
+        assert(texture_pack_compositor("unit-compositor-v1") && !texture_pack_compositor("other-v1"));
         for(i=0;i<count;i++) assert(strstr(g_entries[i].path,"textures/p") && g_entries[i].path[strlen(g_entries[i].path)-5]==(char)('0'+i));
         while(strlen(list)<PACK_LIST_CAP+40) strcat(list,";faithful-hd-0123456789a0-opacity-with-a-longer-name");
         g_count=0; read_packs(root,list);
@@ -465,6 +512,7 @@ int main(void)
     texture_pack_set_wide_replay_filter(replay_source, NULL);
     texture_pack_shutdown(&device);
     assert(!g_wide_replay_filter && !g_wide_replay_user);
+    assert(!texture_pack_compositor("unit-compositor-v1"));
     {
         uint8_t hd[8*8*4];unsigned n;
         RecompTextureSource live={0};
@@ -495,6 +543,17 @@ int main(void)
         }
         assert(texture_pack_memory_register(3,123,6,4,4,hd,8,8));
         assert(texture_pack_bind(&device,0,&live,NULL,NULL));
+        texture_pack_memory_clear(3);
+        /* A composited, quantized native atlas can be indexed. The host
+         * replacement is BGRA, while the bind still needs a valid palette. */
+        assert(texture_pack_memory_register(4,123,0x0b,4,4,hd,8,8));
+        live.format=0x0b;live.palette=NULL;live.palette_entries=0;
+        assert(!texture_pack_bind(&device,0,&live,NULL,NULL));
+        live.palette=palette;live.palette_entries=4;
+        assert(texture_pack_bind(&device,0,&live,NULL,NULL));
+        assert(!memcmp(((MockTexture *)bound[0])->mips[0],hd,sizeof hd));
+        texture_pack_memory_clear(4);
+        assert(!texture_pack_bind(&device,0,&live,NULL,NULL));
         texture_pack_shutdown(&device);
         assert(!g_memory_count && !g_memory_bytes && !bound[0]);
     }
