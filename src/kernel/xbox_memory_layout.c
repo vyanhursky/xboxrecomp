@@ -67,6 +67,15 @@ void xbox_Nv2aProgressNotify(void)
     LeaveCriticalSection(&progress_lock);
 }
 
+#ifdef NV2A_PROGRESS_FIXTURE
+static volatile LONG parked_waiters;
+
+LONG xbox_Nv2aProgressParkedForTest(void)
+{
+    return InterlockedCompareExchange(&parked_waiters, 0, 0);
+}
+#endif
+
 int xbox_Nv2aProgressWait(uint32_t observed, unsigned milliseconds)
 {
     int changed;
@@ -75,8 +84,15 @@ int xbox_Nv2aProgressWait(uint32_t observed, unsigned milliseconds)
 #endif
     InitOnceExecuteOnce(&progress_once, progress_initialize, NULL, NULL);
     EnterCriticalSection(&progress_lock);
-    if ((uint32_t)InterlockedCompareExchange(&progress_epoch, 0, 0) == observed)
+    if ((uint32_t)InterlockedCompareExchange(&progress_epoch, 0, 0) == observed) {
+#ifdef NV2A_PROGRESS_FIXTURE
+        InterlockedIncrement(&parked_waiters);
+#endif
         SleepConditionVariableCS(&progress_changed, &progress_lock, milliseconds);
+#ifdef NV2A_PROGRESS_FIXTURE
+        InterlockedDecrement(&parked_waiters);
+#endif
+    }
     changed = (uint32_t)InterlockedCompareExchange(&progress_epoch, 0, 0) != observed;
     LeaveCriticalSection(&progress_lock);
 #if !defined(_WIN32)
