@@ -1110,10 +1110,19 @@ static void close_current_handle(int flush_file)
     g_eax = flush_file ? (uint32_t)status : STATUS_SUCCESS;
 }
 
-static RECOMP_TLS uint32_t checked_file_close_stack;
+typedef struct {
+    uint32_t argument_stack;
+    int observed;
+} CheckedFileClose;
+
+static RECOMP_TLS CheckedFileClose *checked_file_close;
 static void bridge_NtClose(void)
 {
-    close_current_handle(checked_file_close_stack != 0 && g_esp == checked_file_close_stack);
+    CheckedFileClose *request = checked_file_close;
+    int checked = request && g_esp == request->argument_stack;
+    if (checked)
+        request->observed = 1;
+    close_current_handle(checked);
 }
 
 /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
@@ -12116,10 +12125,14 @@ int xbox_kernel_close_current_file_checked(uint32_t xbox_va)
     recomp_func_t bridge = recomp_lookup_kernel(xbox_va);
     if (!bridge || g_slot_ordinals[g_kernel_dispatch_slot] != 187 || !g_esp)
         return 0;
-    uint32_t previous = checked_file_close_stack;
-    checked_file_close_stack = g_esp;
+    /* Dispatch consumes the return address before invoking an ordinal. */
+    CheckedFileClose request = {g_esp + 4, 0};
+    CheckedFileClose *previous = checked_file_close;
+    checked_file_close = &request;
     bridge();
-    checked_file_close_stack = previous;
+    checked_file_close = previous;
+    if (!request.observed)
+        g_eax = STATUS_UNSUCCESSFUL;
     return 1;
 }
 

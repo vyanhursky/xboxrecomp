@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include "xbox_memory_layout.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -73,6 +74,76 @@ static NTSTATUS query(const char *path)
 }
 
 #if !defined(_WIN32)
+extern RECOMP_TLS uint32_t g_eax, g_esp;
+extern ptrdiff_t g_xbox_mem_offset;
+recomp_func_t recomp_lookup_kernel(uint32_t xbox_va);
+int xbox_kernel_close_current_file_checked(uint32_t xbox_va);
+
+static uint32_t open_guest_file_for_close(uint8_t *memory)
+{
+    uint32_t *stack = (uint32_t *)(memory+0x20000);
+    const char path[] = "D:\\adx\\native-close";
+    uint16_t *name = (uint16_t *)(memory+0x40100);
+    name[0]=sizeof path-1;
+    name[1]=sizeof path;
+    *(uint32_t *)(memory+0x40104)=0x40200;
+    memcpy(memory+0x40200,path,sizeof path);
+    *(uint32_t *)(memory+0x40004)=0x40100;
+    uint32_t args[] = {0,0x40500,0x40100000,0x40000,0x40600,1,0x60};
+    memcpy(stack,args,sizeof args);
+    g_esp=0x20000;
+    recomp_lookup_kernel(*(uint32_t *)(memory+0x10000))();
+    if (g_eax || g_esp!=0x20000+sizeof args)
+        return 0;
+    return *(uint32_t *)(memory+0x40500);
+}
+
+static void check_guest_checked_close(const char *path)
+{
+    const size_t extent=16*1024*1024;
+    uint8_t *memory=VirtualAlloc(NULL,extent,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    struct stat wanted;
+    if (!memory || stat(path,&wanted)!=0) {
+        check(0,"prepare guest checked-close fixture",0);
+        if (memory) VirtualFree(memory,0,MEM_RELEASE);
+        return;
+    }
+    g_xbox_mem_offset=(ptrdiff_t)memory;
+    g_xbox_map_size=extent;
+    *(uint32_t *)(memory+0x10000)=0x800000CAu; /* NtOpenFile */
+    *(uint32_t *)(memory+0x10004)=0x800000BBu; /* NtClose */
+    xbox_kernel_set_thunk_address(0x10000,2);
+    xbox_kernel_bridge_init();
+    const uint32_t close_va=*(uint32_t *)(memory+0x10004);
+
+    for (int fault=0;fault<2;++fault) {
+        uint32_t handle=open_guest_file_for_close(memory);
+        if (!handle) {
+            check(0,"open real file through guest thunk",g_eax);
+            break;
+        }
+        if (fault) {
+            int detached=0;
+            for (int fd=3;fd<256;++fd) {
+                struct stat current;
+                if (fstat(fd,&current)==0 && current.st_dev==wanted.st_dev &&
+                        current.st_ino==wanted.st_ino && close(fd)==0)
+                    ++detached;
+            }
+            check(detached==1,"invalidate the native descriptor behind the guest token",(unsigned)detached);
+        }
+        *(uint32_t *)(memory+0x20004)=handle;
+        g_esp=0x20000;
+        int called=xbox_kernel_close_current_file_checked(close_va);
+        uint32_t expected=fault?(uint32_t)STATUS_UNSUCCESSFUL:STATUS_SUCCESS;
+        check(called && g_eax==expected && g_esp==0x20008,
+              fault?"checked dispatch returns real close failure":"checked dispatch flushes and closes a real file",g_eax);
+    }
+    g_xbox_mem_offset=0;
+    g_xbox_map_size=0;
+    VirtualFree(memory,0,MEM_RELEASE);
+}
+
 static void check_host_file_close(const char *directory)
 {
     char path[700];
@@ -93,6 +164,7 @@ static void check_host_file_close(const char *directory)
     } else {
         check(0, "reopen real host file", 0);
     }
+    check_guest_checked_close(path);
     unlink(path);
 }
 #endif
