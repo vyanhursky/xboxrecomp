@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #endif
@@ -71,6 +72,31 @@ static NTSTATUS query(const char *path)
     return xbox_NtQueryFullAttributesFile(&oa, &info);
 }
 
+#if !defined(_WIN32)
+static void check_host_file_close(const char *directory)
+{
+    char path[700];
+    snprintf(path, sizeof path, "%s/native-close", directory);
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        check(0, "prepare real host file for close failure", 0);
+        return;
+    }
+    HANDLE file = w32_open_handle(fd, path);
+    close(fd); /* The live host handle now refers to a closed descriptor. */
+    NTSTATUS status = xbox_NtClose(file);
+    check(status == STATUS_UNSUCCESSFUL, "host close EBADF propagates", (unsigned)status);
+    fd = open(path, O_RDWR);
+    if (fd >= 0) {
+        status = xbox_NtClose(w32_open_handle(fd, path));
+        check(status == STATUS_SUCCESS, "valid host file closes successfully", (unsigned)status);
+    } else {
+        check(0, "reopen real host file", 0);
+    }
+    unlink(path);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     char root[512], adx[600];
@@ -116,6 +142,10 @@ int main(int argc, char **argv)
     check((uint32_t)st == 0xC0000034u, "missing file: NAME_NOT_FOUND", (unsigned)st);
     st = query("D:\\media\\event\\CLIP0001.BIN");
     check((uint32_t)st == 0xC0000034u, "missing directory: NAME_NOT_FOUND too", (unsigned)st);
+
+#if !defined(_WIN32)
+    check_host_file_close(adx);
+#endif
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

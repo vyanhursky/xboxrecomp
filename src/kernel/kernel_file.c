@@ -443,8 +443,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
     if (Handle && Handle != INVALID_HANDLE_VALUE) {
         overwrite_settle(Handle);
         xbox_dir_context_drop(Handle);
-        CloseHandle(Handle);
-        return STATUS_SUCCESS;
+        return CloseHandle(Handle) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
     return STATUS_INVALID_HANDLE;
 }
@@ -1328,8 +1327,7 @@ NTSTATUS __stdcall xbox_NtClose(HANDLE Handle)
         /* Before CloseHandle: once the object is freed its address can come
          * back as the next handle, which must not inherit this search. */
         xbox_dir_context_drop(Handle);
-        CloseHandle(Handle);
-        return STATUS_SUCCESS;
+        return CloseHandle(Handle) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
     return STATUS_INVALID_HANDLE;
 }

@@ -80,6 +80,7 @@ set(XBOXRECOMP_LIBS
     xbox_video
 )
 add_library(xboxrecomp INTERFACE)
+set_property(TARGET xboxrecomp PROPERTY XBOXRECOMP_CHECKED_FILE_CLOSE TRUE)
 if(UNIX AND NOT APPLE)
     # The archives call each other both ways (the APU reaches the kernel's
     # memory map, the kernel raises the APU's interrupt). GNU ld scans each

@@ -1084,9 +1084,10 @@ static int  bridge_handle_is_async(uint32_t token);
 static void   bridge_write_handle(uint32_t handle_va, HANDLE h);
 static HANDLE bridge_take_handle(uint32_t token);
 
-static void bridge_NtClose(void)
+static void close_current_handle(int flush_file)
 {
     uint32_t raw_handle = STACK_ARG(0);
+    NTSTATUS status = STATUS_INVALID_HANDLE;
 
     if (KERNEL_LOG_ON()) {
         fprintf(stderr, "  [KERNEL] NtClose: handle=0x%08X\n", raw_handle);
@@ -1099,10 +1100,20 @@ static void bridge_NtClose(void)
     /* Close real handles but skip fake/synthetic ones */
     if (raw_handle && raw_handle != 0xDEAD0001u && raw_handle != 0xBEEF0010u) {
         HANDLE h = bridge_take_handle(raw_handle);
-        if (h && h != INVALID_HANDLE_VALUE)
-            xbox_NtClose(h);   /* settles a pending overwrite; drops a dir context */
+        if (h && h != INVALID_HANDLE_VALUE) {
+            int flushed = !flush_file || FlushFileBuffers(h);
+            status = xbox_NtClose(h);  /* settles a pending overwrite; drops a dir context */
+            if (!flushed && status == STATUS_SUCCESS)
+                status = STATUS_UNSUCCESSFUL;
+        }
     }
-    g_eax = 0; /* STATUS_SUCCESS */
+    g_eax = flush_file ? (uint32_t)status : STATUS_SUCCESS;
+}
+
+static RECOMP_TLS uint32_t checked_file_close_stack;
+static void bridge_NtClose(void)
+{
+    close_current_handle(checked_file_close_stack != 0 && g_esp == checked_file_close_stack);
 }
 
 /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
@@ -12095,6 +12106,21 @@ recomp_func_t recomp_lookup_kernel(uint32_t xbox_va)
         }
     }
     return NULL;
+}
+
+/* Called by a host observer of a synchronous guest file write. Use ordinary
+ * dispatch and its stack cleanup, while checking both host operations on the
+ * selected close. A nested guest call uses a different stack position. */
+int xbox_kernel_close_current_file_checked(uint32_t xbox_va)
+{
+    recomp_func_t bridge = recomp_lookup_kernel(xbox_va);
+    if (!bridge || g_slot_ordinals[g_kernel_dispatch_slot] != 187 || !g_esp)
+        return 0;
+    uint32_t previous = checked_file_close_stack;
+    checked_file_close_stack = g_esp;
+    bridge();
+    checked_file_close_stack = previous;
+    return 1;
 }
 
 /* ── Initialization ─────────────────────────────────────── */
