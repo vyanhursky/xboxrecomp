@@ -103,6 +103,33 @@ int main(int argc, char **argv)
         apu_wav_write((const int16_t *)"\1\2\3\4", 1);   /* no-op closed */
         n = parse(path);
         CHECK("data size = 3 x 256 x 4", n == 3 * GRANULE);
+    } else if (!strcmp(mode, "surround")) {
+        static const int16_t frames[2][6] = {
+            { 100, -200, 300, -400, 500, -600 },
+            { 101, -201, 301, -401, 501, -601 }
+        };
+        unsigned char header[68], samples[24];
+        FILE *f;
+        CHECK("open 5.1", apu_wav_open_surround(path, 0));
+        apu_wav_write(&frames[0][0], 2);
+        apu_wav_close();
+        f = fopen(path, "rb");
+        if (!f) return 1;
+        if (fread(header, 1, sizeof header, f) != sizeof header ||
+            fread(samples, 1, sizeof samples, f) != sizeof samples) {
+            fclose(f);
+            return 1;
+        }
+        CHECK("extensible PCM with six channels", le32(header + 16) == 40 &&
+              header[20] == 0xfe && header[21] == 0xff && header[22] == 6 &&
+              le32(header + 44) == 1);
+        CHECK("speaker mask and frame stride", le32(header + 40) == 0x3f && header[32] == 12);
+        CHECK("data chunk and sizes", !memcmp(header + 60, "data", 4) &&
+              le32(header + 64) == 24 && le32(header + 4) == 84 && fgetc(f) == EOF);
+        for (int i = 0; i < 12; ++i)
+            CHECK("interleaved speaker samples",
+                  (int16_t)(samples[2 * i] | (samples[2 * i + 1] << 8)) == frames[i / 6][i % 6]);
+        fclose(f);
     } else if (!strcmp(mode, "cap")) {
         CHECK("open", apu_wav_open(path, 2.0 * GRANULE / 48000.0));
         write_frames(0, 3 * GRANULE);

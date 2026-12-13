@@ -23,7 +23,12 @@ void xa2_shutdown(void);
 /* Returns 1 if XAudio2 is active. */
 int xa2_is_active(void);
 
-/* Submit interleaved stereo 16-bit samples. Returns 1 if accepted. */
+#if defined(_WIN32)
+/* Negotiated interleaved PCM channel count, or 0 when inactive. */
+int xa2_output_channels(void);
+#endif
+
+/* Submit interleaved 16-bit PCM frames. Returns 1 if accepted. */
 int xa2_submit_samples(const int16_t *samples, int num_samples);
 
 /* Get the preferred buffer size in samples. */

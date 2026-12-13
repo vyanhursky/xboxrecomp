@@ -1,8 +1,9 @@
 /*
  * apu_wav.h -- the WAV tap on the APU's output (RECOMP_AUDIO_WAV).
  *
- * Writes exactly the samples handed to the host device -- 48 kHz, 16-bit
- * stereo, after the mixdown, tone and software mixer. That is what the APU
+ * Records 48 kHz, 16-bit PCM after the tone and software mixer. The
+ * RECOMP_AUDIO_WAV_51 diagnostic can select the six speaker bins even
+ * when the device itself is playing stereo. That is what the APU
  * produced, not what the speaker played: when a period reaches the device
  * late, the device plays silence of its own in the meantime, and the file
  * has no hole there. Whether the output was continuous is measured from the
@@ -29,8 +30,9 @@
  * much audio is written); <= 0 is uncapped. Returns 1 on success. A second
  * open while one is active is refused (returns 0). */
 int  apu_wav_open(const char *path, double max_secs);
+int  apu_wav_open_surround(const char *path, double max_secs);
 
-/* Append `count` stereo sample frames (interleaved L/R). No-op when closed. */
+/* Append interleaved frames at the channel count selected by open. */
 void apu_wav_write(const int16_t *samples, int count);
 
 /* Finalise the header and close. Safe to call more than once and from any
