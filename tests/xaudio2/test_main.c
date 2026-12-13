@@ -19,7 +19,10 @@ static IXAudio2SourceVoice source;
 static IXAudio2MasteringVoiceVtbl master_vtable;
 static IXAudio2SourceVoiceVtbl source_vtable;
 static const BYTE *queued[8];
-static BYTE snapshots[8][4096 * 4];
+static BYTE snapshots[8][4096 * 12];
+static DWORD endpoint_mask, source_mask;
+static WORD source_channels, source_tag, source_align;
+static int reject_surround;
 static UINT32 queued_bytes[8], queue_count;
 static UINT32 max_queue = 3;   /* the buffer count the backend was given */
 
@@ -45,10 +48,24 @@ static HRESULT fake_master(IXAudio2MasteringVoice **out)
     return master_result;
 }
 
-static HRESULT fake_source(IXAudio2SourceVoice **out)
+static HRESULT fake_source(IXAudio2SourceVoice **out, const WAVEFORMATEX *format)
 {
+    source_channels = format->nChannels;
+    source_tag = format->wFormatTag;
+    source_align = format->nBlockAlign;
+    source_mask = source_tag == WAVE_FORMAT_EXTENSIBLE
+        ? ((const WAVEFORMATEXTENSIBLE *)format)->dwChannelMask : 0;
+    if (reject_surround && source_channels == 6)
+        return E_FAIL;
     if (SUCCEEDED(source_result)) *out = &source;
     return source_result;
+}
+
+static HRESULT STDMETHODCALLTYPE get_channel_mask(IXAudio2MasteringVoice *voice, DWORD *mask)
+{
+    CHECK(voice == &master);
+    *mask = endpoint_mask;
+    return S_OK;
 }
 
 static void STDMETHODCALLTYPE destroy_master(IXAudio2MasteringVoice *voice)
@@ -96,7 +113,7 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
 #undef IXAudio2_CreateMasteringVoice
 #define IXAudio2_CreateMasteringVoice(engine, out, ...) fake_master(out)
 #undef IXAudio2_CreateSourceVoice
-#define IXAudio2_CreateSourceVoice(engine, out, ...) fake_source(out)
+#define IXAudio2_CreateSourceVoice(engine, out, format, ...) fake_source(out, format)
 #undef IXAudio2_Release
 #define IXAudio2_Release(...) ((void)++releases)
 #undef IXAudio2SourceVoice_Start
@@ -129,6 +146,9 @@ static void reset(void)
     g_xa2_dry = 0;
     com_refs = releases = master_destroys = source_destroys = 0;
     queue_count = 0;
+    endpoint_mask = 3;
+    source_mask = source_channels = source_tag = source_align = 0;
+    reject_surround = 0;
     com_result = create_result = master_result = source_result = S_OK;
     start_result = submit_result = S_OK;
 }
@@ -155,6 +175,7 @@ static void check_init_failures(HRESULT com_hr)
 int main(void)
 {
     master_vtable.DestroyVoice = destroy_master;
+    master_vtable.GetChannelMask = get_channel_mask;
     source_vtable.DestroyVoice = destroy_source;
     master.lpVtbl = &master_vtable;
     source.lpVtbl = &source_vtable;
@@ -162,6 +183,7 @@ int main(void)
      * defaults and the override are checked at the end. */
     put_env("RECOMP_AUDIO_BUF_SAMPLES=1024");
     put_env("RECOMP_AUDIO_BUF_COUNT=3");
+    put_env("RECOMP_AUDIO_OUTPUT=");
     check_init_failures(S_OK);
     check_init_failures(S_FALSE);
     check_init_failures(RPC_E_CHANGED_MODE);
@@ -380,6 +402,36 @@ int main(void)
         }
         max_queue = 8;
     }
+
+    /* Accept either standard 5.1 layout, with an interleaved six-channel queue.
+     * A stereo-only endpoint and a failed 5.1 source both retry in stereo. */
+    put_env("RECOMP_AUDIO_OUTPUT=5.1");
+    put_env("RECOMP_AUDIO_BUF_SAMPLES=512");
+    put_env("RECOMP_AUDIO_BUF_COUNT=4");
+    for (int side = 0; side < 2; ++side) {
+        int16_t frames[512 * 6];
+        reset();
+        endpoint_mask = side ? APU_SURROUND_SIDE_MASK : APU_SURROUND_BACK_MASK;
+        CHECK(xa2_init() && xa2_output_channels() == 6);
+        CHECK(source_mask == endpoint_mask && source_tag == WAVE_FORMAT_EXTENSIBLE && source_align == 12);
+        for (int i = 0; i < 512 * 6; ++i)
+            frames[i] = (int16_t)i;
+        CHECK(xa2_submit_samples(frames, 256));
+        CHECK(queue_count == 0);
+        CHECK(xa2_submit_samples(frames + 256 * 6, 256));
+        CHECK(queue_count == 1 && queued_bytes[0] == sizeof frames);
+        CHECK(memcmp(snapshots[0], frames, sizeof frames) == 0);
+        xa2_shutdown();
+    }
+    for (int failure = 0; failure < 2; ++failure) {
+        reset();
+        endpoint_mask = failure ? APU_SURROUND_BACK_MASK : 0x33;
+        reject_surround = failure;
+        CHECK(xa2_init() && xa2_output_channels() == 2);
+        CHECK(master_destroys == 1 && source_tag == WAVE_FORMAT_PCM && source_align == 4);
+        xa2_shutdown();
+    }
+    put_env("RECOMP_AUDIO_OUTPUT=");
 
     /* The init line names the sizes (last, since stderr is redirected). */
     {
