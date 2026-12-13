@@ -35,6 +35,7 @@ if(MSVC)
 endif()
 
 if(WIN32)
+    target_sources(xbox_apu PRIVATE apu_windows_endpoint.c)
     # xaudio2_8 for XAudio2Create, which apu_xaudio2.c calls directly.
     # It was missing: nothing had ever referenced this library from a linked
     # target, so the archive was built and never pulled in, and the first
