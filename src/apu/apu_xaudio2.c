@@ -20,6 +20,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <xaudio2.h>
+#include "apu_windows_endpoint.h"
 
 #pragma comment(lib, "xaudio2.lib")
 #pragma comment(lib, "ole32.lib")
@@ -89,17 +90,18 @@ static HRESULT xa2_start_voices(int surround)
     static const GUID pcm = { 1, 0, 0x0010, { 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71 } };
     const int channels = surround ? APU_SURROUND_CHANNELS : XA2_STEREO_CHANNELS;
     WAVEFORMATEXTENSIBLE format = { 0 };
-    DWORD mask = 0;
-    HRESULT hr = IXAudio2_CreateMasteringVoice(g_xa2, &g_xa2_master,
-        surround ? XAUDIO2_DEFAULT_CHANNELS : XA2_STEREO_CHANNELS,
-        XA2_SAMPLE_RATE, 0, NULL, NULL, 0);
-    if (FAILED(hr))
-        return hr;
+    LPWSTR endpoint = NULL;
+    HRESULT hr;
 
     if (surround) {
-        hr = g_xa2_master->lpVtbl->GetChannelMask(g_xa2_master, &mask);
-        if (FAILED(hr))
+        DWORD mask;
+        /* The XAudio2 mastering voice can advertise a virtual 7.1 layout
+         * even on a stereo device. Use the endpoint's shared-mode mask. */
+        hr = xa2_default_endpoint(&endpoint, &mask);
+        if (FAILED(hr)) {
+            CoTaskMemFree(endpoint);
             return hr;
+        }
         if ((mask & APU_SURROUND_BACK_MASK) == APU_SURROUND_BACK_MASK)
             format.dwChannelMask = APU_SURROUND_BACK_MASK;
         else if ((mask & APU_SURROUND_SIDE_MASK) == APU_SURROUND_SIDE_MASK)
@@ -107,12 +109,20 @@ static HRESULT xa2_start_voices(int surround)
         else {
             fprintf(stderr, "[XA2] Default endpoint speaker mask 0x%lX lacks a 5.1 layout\n",
                     (unsigned long)mask);
+            CoTaskMemFree(endpoint);
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
         }
         format.Format.cbSize = 22;
         format.Samples.wValidBitsPerSample = 16;
         format.SubFormat = pcm;
     }
+    hr = IXAudio2_CreateMasteringVoice(g_xa2, &g_xa2_master,
+        surround ? XAUDIO2_DEFAULT_CHANNELS : XA2_STEREO_CHANNELS,
+        XA2_SAMPLE_RATE, 0, endpoint, NULL, 0);
+    CoTaskMemFree(endpoint);
+    if (FAILED(hr))
+        return hr;
+
     format.Format.wFormatTag = surround ? WAVE_FORMAT_EXTENSIBLE : WAVE_FORMAT_PCM;
     format.Format.nChannels = (WORD)channels;
     format.Format.nSamplesPerSec = XA2_SAMPLE_RATE;

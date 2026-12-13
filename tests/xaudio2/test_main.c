@@ -23,6 +23,7 @@ static BYTE snapshots[8][4096 * 12];
 static DWORD endpoint_mask, source_mask;
 static WORD source_channels, source_tag, source_align;
 static int reject_surround;
+static UINT32 mastering_channels;
 static UINT32 queued_bytes[8], queue_count;
 static UINT32 max_queue = 3;   /* the buffer count the backend was given */
 
@@ -42,8 +43,10 @@ static HRESULT fake_create(IXAudio2 **out)
     return create_result;
 }
 
-static HRESULT fake_master(IXAudio2MasteringVoice **out)
+static HRESULT fake_master(IXAudio2MasteringVoice **out, UINT32 channels, LPCWSTR endpoint)
 {
+    mastering_channels = channels;
+    CHECK((endpoint != NULL) == (channels == XAUDIO2_DEFAULT_CHANNELS));
     if (SUCCEEDED(master_result)) *out = &master;
     return master_result;
 }
@@ -61,9 +64,11 @@ static HRESULT fake_source(IXAudio2SourceVoice **out, const WAVEFORMATEX *format
     return source_result;
 }
 
-static HRESULT STDMETHODCALLTYPE get_channel_mask(IXAudio2MasteringVoice *voice, DWORD *mask)
+HRESULT xa2_default_endpoint(LPWSTR *id, DWORD *mask)
 {
-    CHECK(voice == &master);
+    *id = CoTaskMemAlloc(sizeof(wchar_t));
+    if (!*id) return E_OUTOFMEMORY;
+    **id = 0;
     *mask = endpoint_mask;
     return S_OK;
 }
@@ -111,7 +116,8 @@ static HRESULT fake_submit(const XAUDIO2_BUFFER *buffer)
 #define CoUninitialize() ((void)--com_refs)
 #define XAudio2Create(out, ...) fake_create(out)
 #undef IXAudio2_CreateMasteringVoice
-#define IXAudio2_CreateMasteringVoice(engine, out, ...) fake_master(out)
+#define IXAudio2_CreateMasteringVoice(engine, out, channels, rate, flags, endpoint, ...) \
+    fake_master(out, channels, endpoint)
 #undef IXAudio2_CreateSourceVoice
 #define IXAudio2_CreateSourceVoice(engine, out, format, ...) fake_source(out, format)
 #undef IXAudio2_Release
@@ -175,7 +181,6 @@ static void check_init_failures(HRESULT com_hr)
 int main(void)
 {
     master_vtable.DestroyVoice = destroy_master;
-    master_vtable.GetChannelMask = get_channel_mask;
     source_vtable.DestroyVoice = destroy_source;
     master.lpVtbl = &master_vtable;
     source.lpVtbl = &source_vtable;
@@ -413,6 +418,7 @@ int main(void)
         reset();
         endpoint_mask = side ? APU_SURROUND_SIDE_MASK : APU_SURROUND_BACK_MASK;
         CHECK(xa2_init() && xa2_output_channels() == 6);
+        CHECK(mastering_channels == XAUDIO2_DEFAULT_CHANNELS);
         CHECK(source_mask == endpoint_mask && source_tag == WAVE_FORMAT_EXTENSIBLE && source_align == 12);
         for (int i = 0; i < 512 * 6; ++i)
             frames[i] = (int16_t)i;
@@ -428,7 +434,8 @@ int main(void)
         endpoint_mask = failure ? APU_SURROUND_BACK_MASK : 0x33;
         reject_surround = failure;
         CHECK(xa2_init() && xa2_output_channels() == 2);
-        CHECK(master_destroys == 1 && source_tag == WAVE_FORMAT_PCM && source_align == 4);
+        CHECK(master_destroys == failure && mastering_channels == 2 &&
+              source_tag == WAVE_FORMAT_PCM && source_align == 4);
         xa2_shutdown();
     }
     put_env("RECOMP_AUDIO_OUTPUT=");
