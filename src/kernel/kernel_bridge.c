@@ -30,6 +30,8 @@
 #define _GNU_SOURCE   /* sched_setaffinity, CPU_SET */
 #endif
 #include <sched.h>
+#elif !defined(_WIN32)
+#include <sched.h>
 #endif
 #include "kernel.h"
 #include "guest_vmem.h"
@@ -2975,8 +2977,8 @@ static int kernel_call_isr(uint32_t vector)
  * clock stopped -- on its legal screen, in about one run in three.
  *
  * Status registers are write-1-to-clear only where the title port traps their
- * pages (src/hooks/nv2a_regs.c in Def Jam), and its acknowledgements call
- * xbox_Nv2aIntrUpdate so the summary follows at once, as the hardware's does.
+ * pages (src/hooks/nv2a_regs.c in Def Jam). Those traps use the same interrupt
+ * operations as the producers, so the summary follows each change in order.
  * A unit whose page nobody models is acknowledged here after each delivery
  * instead, which is the old behaviour and better than an interrupt storm.
  *
@@ -3478,8 +3480,32 @@ static void nv2a_wr(uint32_t off, uint32_t v)
     xbox_Nv2aRegWrite(XBOX_NV2A_REG_BASE + off, v);
 }
 
-/* PMC_INTR_0 as the hardware computes it, from each unit's status and enable. */
-static uint32_t nv2a_intr_summary(void)
+/* The guest calls these operations from its MMIO fault handler. Hold the lock
+ * only across register access through the raw page hooks. No logging, guest
+ * dispatch or access to protected pages may run while it is held. The paced
+ * vblank path keeps its separate plain-memory handshake. */
+static volatile LONG g_nv2a_intr_lock;
+
+static void nv2a_intr_lock(void)
+{
+    while (InterlockedCompareExchange(&g_nv2a_intr_lock, 1, 0)) {
+#ifdef _WIN32
+        if (!SwitchToThread())
+            Sleep(1);
+#else
+        sched_yield();
+#endif
+    }
+}
+
+static void nv2a_intr_unlock(void)
+{
+    InterlockedExchange(&g_nv2a_intr_lock, 0);
+}
+
+/* Compute and publish PMC_INTR_0 while holding the same lock as the changes
+ * it summarizes. A refresh cannot overwrite a newer summary after unlocking. */
+static uint32_t nv2a_intr_publish(void)
 {
     uint32_t s = 0;
     if (nv2a_rd(NV2A_PCRTC_INTR_0) & nv2a_rd(NV2A_PCRTC_INTR_EN_0))
@@ -3488,19 +3514,52 @@ static uint32_t nv2a_intr_summary(void)
         s |= NV2A_PMC_INTR_PTIMER;
     if (nv2a_rd(NV2A_PGRAPH_INTR) & nv2a_rd(NV2A_PGRAPH_INTR_EN))
         s |= NV2A_PMC_INTR_PGRAPH;
+    nv2a_wr(NV2A_PMC_INTR_0, s);
     return s;
 }
 
-/* Publish the summary where the title reads it. The title port calls this
- * after an acknowledgement, from whichever thread made it. */
-void xbox_Nv2aIntrUpdate(void)
+uint32_t xbox_Nv2aIntrUpdate(void)
 {
-    nv2a_wr(NV2A_PMC_INTR_0, nv2a_intr_summary());
+    nv2a_intr_lock();
+    uint32_t summary = nv2a_intr_publish();
+    nv2a_intr_unlock();
+    return summary;
 }
 
-static void nv2a_latch(uint32_t off, uint32_t bits)
+uint32_t xbox_Nv2aIntrRead(uint32_t va)
 {
-    nv2a_wr(off, nv2a_rd(off) | bits);
+    nv2a_intr_lock();
+    uint32_t value = xbox_Nv2aRegRead(va);
+    nv2a_intr_unlock();
+    return value;
+}
+
+static void nv2a_intr_write(uint32_t va, uint32_t mask, uint32_t bits)
+{
+    nv2a_intr_lock();
+    xbox_Nv2aRegWrite(va, (xbox_Nv2aRegRead(va) & ~mask) | bits);
+    nv2a_intr_publish();
+    nv2a_intr_unlock();
+}
+
+void xbox_Nv2aIntrRaise(uint32_t va, uint32_t bits)
+{
+    nv2a_intr_write(va, bits, bits);
+}
+
+void xbox_Nv2aIntrAck(uint32_t va, uint32_t bits)
+{
+    nv2a_intr_write(va, bits, 0);
+}
+
+void xbox_Nv2aIntrEnable(uint32_t va, uint32_t mask, uint32_t bits)
+{
+    nv2a_intr_write(va, mask, bits & mask);
+}
+
+static uint32_t nv2a_intr_read(uint32_t off)
+{
+    return xbox_Nv2aIntrRead(XBOX_NV2A_REG_BASE + off);
 }
 
 /* The vertical blank: latched 60 times a second.
@@ -3572,7 +3631,7 @@ static void kernel_vblank_tick(void)
             }
         }
     }
-    nv2a_latch(NV2A_PCRTC_INTR_0, NV2A_PCRTC_INTR_VBLANK);
+    xbox_Nv2aIntrRaise(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0, NV2A_PCRTC_INTR_VBLANK);
 }
 
 /*
@@ -3687,8 +3746,8 @@ static void kernel_ptimer_tick(void)
                 fprintf(stderr, "  [PTIMER] deadline %08X is %d ahead of count %08X%08X"
                                 " (last fired %08X, INTR %08X EN %08X)%c",
                         alarm, (int)(alarm - (uint32_t)now), (uint32_t)(now >> 32),
-                        (uint32_t)now, fired_alarm, nv2a_rd(NV2A_PTIMER_INTR_0),
-                        nv2a_rd(NV2A_PTIMER_INTR_EN_0), 10);
+                        (uint32_t)now, fired_alarm, nv2a_intr_read(NV2A_PTIMER_INTR_0),
+                        nv2a_intr_read(NV2A_PTIMER_INTR_EN_0), 10);
             }
         }
         {
@@ -3703,7 +3762,7 @@ static void kernel_ptimer_tick(void)
                 told_q2 = (uint64_t)qpc.QuadPart;
                 fprintf(stderr, "  [PTIMER] deadline %08X fired, not re-armed: INTR %08X EN %08X"
                                 " PMC_INTR %08X PMC_EN %08X%c",
-                        alarm, nv2a_rd(NV2A_PTIMER_INTR_0), nv2a_rd(NV2A_PTIMER_INTR_EN_0),
+                        alarm, nv2a_intr_read(NV2A_PTIMER_INTR_0), nv2a_intr_read(NV2A_PTIMER_INTR_EN_0),
                         nv2a_rd(0x00000100u), nv2a_rd(0x00000140u), 10);
             }
         }
@@ -3723,7 +3782,7 @@ static void kernel_ptimer_tick(void)
                         (int)((uint32_t)now - alarm), 10);
         }
     }
-    nv2a_latch(NV2A_PTIMER_INTR_0, NV2A_PTIMER_INTR_ALARM);
+    xbox_Nv2aIntrRaise(XBOX_NV2A_REG_BASE + NV2A_PTIMER_INTR_0, NV2A_PTIMER_INTR_ALARM);
 }
 
 /*
@@ -3790,12 +3849,12 @@ static int kernel_pgraph_present(void)
 
     if (g_swm_head == g_swm_tail)
         return 0;
-    if (nv2a_rd(NV2A_PGRAPH_INTR) != 0) {
+    if (nv2a_intr_read(NV2A_PGRAPH_INTR) != 0) {
         static unsigned held;
         if (held++ < 5 || held % 10000 == 0)
             fprintf(stderr, "  [PGRAPH] software method held: PGRAPH_INTR 0x%08X still"
                             " unacknowledged, %ld queued (#%u)\n",
-                    nv2a_rd(NV2A_PGRAPH_INTR),
+                    nv2a_intr_read(NV2A_PGRAPH_INTR),
                     (long)((g_swm_tail - g_swm_head + PGRAPH_SWM_QUEUE) % PGRAPH_SWM_QUEUE),
                     held);
         return 0;
@@ -3806,7 +3865,7 @@ static int kernel_pgraph_present(void)
     nv2a_wr(NV2A_PGRAPH_TRAPPED_ADDR, method);
     nv2a_wr(NV2A_PGRAPH_TRAPPED_DATA, data);
     nv2a_wr(NV2A_PGRAPH_NSOURCE, NV2A_PGRAPH_NSOURCE_NOTIFICATION);
-    nv2a_latch(NV2A_PGRAPH_INTR, NV2A_PGRAPH_INTR_ERROR);
+    xbox_Nv2aIntrRaise(XBOX_NV2A_REG_BASE + NV2A_PGRAPH_INTR, NV2A_PGRAPH_INTR_ERROR);
     if (n++ < 10 || (n % 500) == 0 || (getenv("RECOMP_PGRAPH_SWM_TRACE") && data < 0x100))
         fprintf(stderr, "  [PGRAPH] software method 0x%04X(0x%X) presented (#%u)\n",
                 method, data, n);
@@ -3829,7 +3888,7 @@ int kernel_nv2a_swm_busy(void)
     uint32_t fifo = nv2a_rd(0x00400720u);          /* NV_PGRAPH_FIFO */
     if (fifo & 1u)
         fifo_used = 1;
-    return g_swm_head != g_swm_tail || nv2a_rd(NV2A_PGRAPH_INTR) != 0
+    return g_swm_head != g_swm_tail || nv2a_intr_read(NV2A_PGRAPH_INTR) != 0
         || g_gpu_servicing || (fifo_used && !(fifo & 1u));
 }
 
@@ -3837,7 +3896,7 @@ int kernel_nv2a_swm_busy(void)
 void kernel_nv2a_swm_state(int *queued, uint32_t *intr, int *servicing, uint32_t *fifo)
 {
     *queued = (int)(g_swm_head - g_swm_tail);
-    *intr = nv2a_rd(NV2A_PGRAPH_INTR);
+    *intr = nv2a_intr_read(NV2A_PGRAPH_INTR);
     *servicing = (int)g_gpu_servicing;
     *fifo = nv2a_rd(0x00400720u);              /* NV_PGRAPH_FIFO */
 }
@@ -3856,16 +3915,15 @@ static int kernel_nv2a_deliver(void)
 
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return 0;
-    xbox_Nv2aIntrUpdate();
-    summary = nv2a_rd(NV2A_PMC_INTR_0);
+    summary = xbox_Nv2aIntrUpdate();
     if (!summary || !(nv2a_rd(NV2A_PMC_INTR_EN_0) & 1u))
         return 0;
     if (!told) {
         told = 1;
         fprintf(stderr, "  [NV2A] interrupts: level model; enables PCRTC 0x%X PTIMER 0x%X"
                         " PGRAPH 0x%X; status write-1-to-clear: PCRTC %s PTIMER %s PGRAPH %s\n",
-                nv2a_rd(NV2A_PCRTC_INTR_EN_0), nv2a_rd(NV2A_PTIMER_INTR_EN_0),
-                nv2a_rd(NV2A_PGRAPH_INTR_EN),
+                nv2a_intr_read(NV2A_PCRTC_INTR_EN_0), nv2a_intr_read(NV2A_PTIMER_INTR_EN_0),
+                nv2a_intr_read(NV2A_PGRAPH_INTR_EN),
                 xbox_Nv2aRegIsHooked(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) ? "yes" : "no",
                 xbox_Nv2aRegIsHooked(XBOX_NV2A_REG_BASE + NV2A_PTIMER_INTR_0) ? "yes" : "no",
                 xbox_Nv2aRegIsHooked(XBOX_NV2A_REG_BASE + NV2A_PGRAPH_INTR) ? "yes" : "no");
@@ -3877,11 +3935,11 @@ static int kernel_nv2a_deliver(void)
     InterlockedExchange(&g_gpu_servicing, 0);
     /* A unit nobody models cannot be acknowledged; do it for the title. */
     if (!xbox_Nv2aRegIsHooked(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0))
-        nv2a_wr(NV2A_PCRTC_INTR_0, 0);
+        xbox_Nv2aIntrAck(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0, UINT32_MAX);
     if (!xbox_Nv2aRegIsHooked(XBOX_NV2A_REG_BASE + NV2A_PTIMER_INTR_0))
-        nv2a_wr(NV2A_PTIMER_INTR_0, 0);
+        xbox_Nv2aIntrAck(XBOX_NV2A_REG_BASE + NV2A_PTIMER_INTR_0, UINT32_MAX);
     if (!xbox_Nv2aRegIsHooked(XBOX_NV2A_REG_BASE + NV2A_PGRAPH_INTR))
-        nv2a_wr(NV2A_PGRAPH_INTR, 0);
+        xbox_Nv2aIntrAck(XBOX_NV2A_REG_BASE + NV2A_PGRAPH_INTR, UINT32_MAX);
     xbox_Nv2aIntrUpdate();
     n++;
     if (claimed <= 0)
@@ -11811,7 +11869,7 @@ extern uint32_t xbox_Nv2aBacklog(void);
  * movie crawled to a stop, 3 start-ups in ~10). */
 static int kernel_nv2a_swm_waiting(void)
 {
-    return g_swm_head != g_swm_tail || nv2a_rd(NV2A_PGRAPH_INTR) != 0 || g_gpu_servicing;
+    return g_swm_head != g_swm_tail || nv2a_intr_read(NV2A_PGRAPH_INTR) != 0 || g_gpu_servicing;
 }
 
 /* And while the executor is more than half a ring behind PUT: on the console
