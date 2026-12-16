@@ -1949,6 +1949,7 @@ static uint32_t linear_twin(uint32_t fmt)
     case 0x06: return 0x12;                /* A8R8G8B8  -> LIN_A8R8G8B8  */
     case 0x07: return 0x1E;                /* X8R8G8B8  -> LIN_X8R8G8B8  */
     case 0x19: return 0x1F;                /* A8        -> LIN_A8        */
+    case 0x1A: return 0x20;                /* A8L8      -> LIN_A8L8      */
     default:   return fmt;                 /* already linear, or unhandled */
     }
 }
@@ -2092,6 +2093,13 @@ static int sample_tex(const Texture *t, uint32_t face_offset,
               | (expand((t >>  8) & 0x0F, 4) << 16)
               | (expand((t >>  4) & 0x0F, 4) <<  8)
               |  expand( t        & 0x0F, 4);
+        return 1;
+    }
+
+    case 0x20: {                                    /* LIN_A8L8 */
+        uint32_t texel = ((const uint16_t *)p)[u];
+        uint32_t luminance = texel & 0xFFu;
+        *argb = ((texel & 0xFF00u) << 16) | (luminance * 0x010101u);
         return 1;
     }
 
@@ -3020,7 +3028,7 @@ static uint32_t tex_texel_bytes(uint32_t fmt)
     case 0x00: case 0x01: case 0x0B: case 0x13: case 0x19: case 0x1F:
         return 1;
     case 0x02: case 0x03: case 0x04: case 0x05: case 0x10: case 0x11:
-    case 0x1C: case 0x1D:
+    case 0x1A: case 0x1C: case 0x1D: case 0x20:
         return 2;
     default:
         return 4;

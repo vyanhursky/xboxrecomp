@@ -9,6 +9,7 @@
 #define COLOR_AT 0x10000u
 #define POS_AT   0x60000u
 #define DIFF_AT  0x70000u
+#define TEX_AT   0x78000u
 #define MEM_BYTES 0x80000u
 static uint8_t s_mem[MEM_BYTES];
 
@@ -51,6 +52,40 @@ static uint32_t pixel_index(uint32_t x,uint32_t y,uint32_t w,uint32_t h,int swiz
     }
     return index;
 }
+/* The portrait combiner uses A8L8 as a facial-detail mask. The software
+ * sampler must keep the alpha separate from the replicated luminance. */
+static void check_a8l8_capture_texture(int swizzled)
+{
+    static const uint16_t texels[8] = {
+        0x001Bu, 0xF041u, 0x6BFFu, 0x5000u,
+        0x02EAu, 0xFF40u, 0x6745u, 0xA400u,
+    };
+    static const uint32_t expected[8] = {
+        0x001B1B1Bu, 0xF0414141u, 0x6BFFFFFFu, 0x50000000u,
+        0x02EAEAEAu, 0xFF404040u, 0x67454545u, 0xA4000000u,
+    };
+    Nv2aTexture texture = {0};
+    uint32_t got[8] = {0};
+    uint32_t x, y;
+
+    texture.offset = TEX_AT;
+    texture.width = 4;
+    texture.height = 2;
+    texture.pitch = 16;
+    texture.color = swizzled ? 0x1A : 0x20;
+    memset(s_mem + TEX_AT, 0xCD, texture.pitch * texture.height);
+    for (y = 0; y < texture.height; y++) {
+        for (x = 0; x < texture.width; x++) {
+            uint32_t offset = swizzled ? 2 * pixel_index(x, y, 4, 2, 1)
+                                       : y * texture.pitch + 2 * x;
+            memcpy(s_mem + TEX_AT + offset, &texels[y * texture.width + x], 2);
+        }
+    }
+
+    CHECK(nv2a_backend_decode_texture(&texture, got));
+    CHECK(memcmp(got, expected, sizeof expected) == 0);
+}
+
 static void draw_quad(void)
 {
     static const float pos[6][3]={{4,4,0},{12,4,0},{12,12,0},{4,4,0},{12,12,0},{4,12,0}};
@@ -109,6 +144,8 @@ int main(void)
 #endif
     for(i=0;i<16;i++)mf(0x0680+4*i,identity[i]);
     m(0x1E94,0);m(0x0358,0x01010101);m(0x030C,0);m(0x035C,0);
+    check_a8l8_capture_texture(0);
+    check_a8l8_capture_texture(1);
     check_capture(32,32,0x108,0);
     check_capture(32,32,0x05050228,1);
     check_capture(128,128,0x07070228,1); /* exact 64 KiB boundary */
