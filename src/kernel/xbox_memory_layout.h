@@ -259,6 +259,15 @@ void     xbox_Nv2aSetPageHooks(uint32_t page_va, uint32_t (*rd)(uint32_t va),
 uint32_t xbox_Nv2aRegRead(uint32_t va);
 void     xbox_Nv2aRegWrite(uint32_t va, uint32_t value);
 
+/* Level-triggered NV2A interrupt model. Use these for the modeled units'
+ * status/enable words. Addresses are aligned guest register VAs. Page hooks
+ * supply raw storage and must not call back into the interrupt model. */
+uint32_t xbox_Nv2aIntrRead(uint32_t va);
+void     xbox_Nv2aIntrRaise(uint32_t va, uint32_t bits);
+void     xbox_Nv2aIntrAck(uint32_t va, uint32_t bits);
+void     xbox_Nv2aIntrEnable(uint32_t va, uint32_t mask, uint32_t bits);
+uint32_t xbox_Nv2aIntrUpdate(void);
+
 /* The executor ran a semaphore release: complete the fence with its value. */
 void xbox_Nv2aSemaphoreRelease(uint32_t value);
 void xbox_MemoryLayoutShutdown(void);
