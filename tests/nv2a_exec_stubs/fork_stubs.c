@@ -85,6 +85,8 @@ int pgraph_d3d11_wide_slabs(int *dt, unsigned max) { (void)dt; (void)max; return
 
 /* texture packs */
 int texture_pack_active(void) { return 0; }
+int texture_pack_portraits_active(void) { return 0; }
+int pgraph_d3d11_try_portrait(const RecompTextureSource *source) { (void)source; return 0; }
 void texture_pack_set_widescreen(int on) { (void)on; }
 
 /* the register file's accessors and the fence */

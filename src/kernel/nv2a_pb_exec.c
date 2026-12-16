@@ -33,6 +33,7 @@
 #include "kernel.h"   /* XBOX_CONTIG_BASE / XBOX_CONTIG_SIZE */
 #include "xbox_memory_layout.h"   /* xbox_Nv2aFrameCounterFlip */
 #include "nv2a_flip_hold.h"
+#include "nv2a_portrait.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 /* The swizzle decoder the D3D8 layer already uses -- one implementation of
  * Morton order, not a second one that can disagree with it. */
@@ -2289,26 +2290,8 @@ static void blend_factor(uint32_t f, const float s[4], const float d[4],
     }
 }
 
-static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
+static void write_pixel_color(uint8_t *row, size_t xi, uint32_t bpp, uint32_t argb)
 {
-    uint8_t *row;
-    size_t xi;
-
-    (void)mem;
-    if (x < (int)s_gpu.clip_x || x >= (int)(s_gpu.clip_x + s_gpu.clip_w))
-        return;
-    if (y < (int)s_gpu.clip_y || y >= (int)(s_gpu.clip_y + s_gpu.clip_h))
-        return;
-    /* A swizzled target is 1<<log on a side, whatever the clip says: past
-     * it the swizzle index wraps onto other texels (xemu bounds it too). */
-    if (s_swz_on && ((uint32_t)x >> ((s_gpu.format >> 16) & 0xF)
-                     || (uint32_t)y >> ((s_gpu.format >> 24) & 0xF)))
-        return;
-    s_gpu.pixels++;
-    if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
-        s_gpu.pixel_max = argb;
-    xi = surface_index(x, y, &row);
-
     /* Blending, with the GL factor set and equations the NV2A takes.
      *
      * Only SRC_ALPHA / ONE_MINUS_SRC_ALPHA used to be honoured and every other
@@ -2370,6 +2353,27 @@ static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
                                         | ((argb >> 5) & 0x07E0)
                                         | ((argb >> 3) & 0x001F));
     }
+}
+static void put_pixel(uint8_t *mem, uint32_t bpp, int x, int y, uint32_t argb)
+{
+    uint8_t *row;
+    size_t xi;
+
+    (void)mem;
+    if (x < (int)s_gpu.clip_x || x >= (int)(s_gpu.clip_x + s_gpu.clip_w))
+        return;
+    if (y < (int)s_gpu.clip_y || y >= (int)(s_gpu.clip_y + s_gpu.clip_h))
+        return;
+    /* A swizzled target is 1<<log on a side, whatever the clip says: past
+     * it the swizzle index wraps onto other texels (xemu bounds it too). */
+    if (s_swz_on && ((uint32_t)x >> ((s_gpu.format >> 16) & 0xF)
+                     || (uint32_t)y >> ((s_gpu.format >> 24) & 0xF)))
+        return;
+    s_gpu.pixels++;
+    if ((argb & 0x00FFFFFFu) > (s_gpu.pixel_max & 0x00FFFFFFu))
+        s_gpu.pixel_max = argb;
+    xi = surface_index(x, y, &row);
+    write_pixel_color(row, xi, bpp, argb);
 }
 
 /* Half-space fill. Barycentric edge functions rather than scanline slopes:
@@ -3205,16 +3209,81 @@ typedef struct {
 
 typedef struct { uint64_t depth_fail, pixels; uint32_t zpass; } XfCount;
 
+/* The guest arms one exact offscreen target, then takes the expanded raster
+ * after its normal GPU fence. The Xbox-size draw still supplies the save. */
+enum { PORTRAIT_MAX_EDGE = 128 * NV2A_PORTRAIT_SCALE };
+typedef struct {
+    uint32_t native_edge, width, color_offset;
+    uint32_t colors[PORTRAIT_MAX_EDGE * PORTRAIT_MAX_EDGE];
+    float depth[PORTRAIT_MAX_EDGE * PORTRAIT_MAX_EDGE];
+    uint64_t pixels;
+} PortraitCapture;
+static PortraitCapture s_portrait;
+static SRWLOCK s_portrait_lock = SRWLOCK_INIT;
+
+void nv2a_portrait_begin(uint32_t color_offset, uint32_t edge)
+{
+    AcquireSRWLockExclusive(&s_portrait_lock);
+    s_portrait.native_edge = edge == 32 || edge == 128 ? edge : 0;
+    s_portrait.color_offset = color_offset;
+    s_portrait.width = 0;
+    s_portrait.pixels = 0;
+    ReleaseSRWLockExclusive(&s_portrait_lock);
+}
+
+int nv2a_portrait_take(uint32_t edge, uint8_t *bgra)
+{
+    int captured = 0;
+    AcquireSRWLockExclusive(&s_portrait_lock);
+    if (edge && edge == s_portrait.native_edge) {
+        if (bgra && s_portrait.pixels) {
+            memcpy(bgra, s_portrait.colors, (size_t)s_portrait.width * s_portrait.width * 4);
+            captured = 1;
+        }
+        s_portrait.native_edge = 0;
+        s_portrait.width = 0;
+    }
+    ReleaseSRWLockExclusive(&s_portrait_lock);
+    return captured;
+}
+
+static int portrait_surface(void)
+{
+    uint32_t edge = s_gpu.clip_w;
+    return (edge == 32 || edge == 128) && edge == s_gpu.clip_h &&
+           (s_gpu.format == 0x05050228u || s_gpu.format == 0x07070228u) &&
+           small_capture_surface();
+}
+
+/* Caller holds the portrait lock and has matched the target. */
+static void portrait_clear(uint32_t mask)
+{
+    size_t count = (size_t)s_portrait.width * s_portrait.width;
+    if (mask & NV097_CLEAR_COLOR_MASK)
+        for (size_t i = 0; i < count; i++)
+            s_portrait.colors[i] = s_gpu.clear_color;
+    if (mask & 1u) {
+        float depth = zclear_value();
+        for (size_t i = 0; i < count; i++)
+            s_portrait.depth[i] = depth;
+    }
+}
+
 /* Rows y0, y0+step, ... < maxy of triangle T. */
-static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt,
+                    PortraitCapture *portrait)
 {
     const float *a = T->a, *b = T->b, *c = T->c;
     const Nv2aVshOutput *va = T->va, *vb = T->vb, *vc = T->vc;
+    const int scale = portrait ? NV2A_PORTRAIT_SCALE : 1;
+    const float step_px = 1.0f / (float)scale;
+    const size_t depth_stride = portrait ? portrait->width : NV_ZBUF_W;
+    float *depth = T->zb && portrait ? portrait->depth : T->zb;
     int x, y, k;
 
-    for (y = y0; y < T->maxy; y += step) {
-        for (x = T->minx; x < T->maxx; x++) {
-            float px = (float)x + 0.5f, py = (float)y + 0.5f;
+    for (y = y0; y < T->maxy * scale; y += step) {
+        for (x = T->minx * scale; x < T->maxx * scale; x++) {
+            float px = ((float)x + 0.5f) * step_px, py = ((float)y + 0.5f) * step_px;
             float w0 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
             float w1 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0]);
             float w2 = (a[0] - c[0]) * (py - c[1]) - (a[1] - c[1]) * (px - c[0]);
@@ -3227,7 +3296,7 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
             l0 = w1 * T->inv_area; l1 = w2 * T->inv_area; l2 = w0 * T->inv_area;
             z = l0 * a[2] + l1 * b[2] + l2 * c[2];
             {
-                float *zp = T->zb ? &T->zb[(size_t)y * NV_ZBUF_W + x] : NULL;
+                float *zp = depth ? &depth[(size_t)y * depth_stride + x] : NULL;
                 int shade = (s_gpu.color_mask & 0x01010101u) || s_gpu.alpha_test;
                 /* Depth test, then shade, then alpha test, and only then the
                  * depth write: an alpha-tested texel that is cut away must
@@ -3290,7 +3359,11 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
                     continue;              /* colour writes off: depth only */
                 cnt->pixels++;
             }
-            put_pixel(T->mem, T->bpp, x, y, argb);
+            if (portrait)
+                write_pixel_color((uint8_t *)(portrait->colors + (size_t)y * portrait->width),
+                                  (size_t)x, 4, argb);
+            else
+                put_pixel(T->mem, T->bpp, x, y, argb);
         }
     }
 }
@@ -3329,7 +3402,7 @@ static void xf_rows_owned(const XfTri *tris, int ntris, int k, int n,
     int i;
     for (i = 0; i < ntris; i++) {
         int y0 = tris[i].miny + ((k - tris[i].miny) % n + n) % n;
-        xf_rows(&tris[i], y0, n, cnt);
+        xf_rows(&tris[i], y0, n, cnt, NULL);
     }
 }
 
@@ -3378,7 +3451,7 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
 
     if (n <= 1 || px < NV_RASTER_MT_MIN_PIXELS) {
         for (k = 0; k < ntris; k++)
-            xf_rows(&T[k], T[k].miny, 1, total);
+            xf_rows(&T[k], T[k].miny, 1, total, NULL);
         return;
     }
     s_pool.tris = T;
@@ -3407,7 +3480,7 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
     int k;
     (void)px;
     for (k = 0; k < ntris; k++)
-        xf_rows(&T[k], T[k].miny, 1, total);
+        xf_rows(&T[k], T[k].miny, 1, total, NULL);
 }
 #endif
 
@@ -3439,6 +3512,22 @@ static void xf_queue_flush(void)
     for (i = 0; i < s_xfq_n; i++)
         s_xfq_tris[i] = s_xfq[i].t;
     xf_rows_parallel(s_xfq_tris, s_xfq_n, s_xfq_px, &cnt);
+    if (portrait_surface()) {
+        AcquireSRWLockExclusive(&s_portrait_lock);
+        if (s_portrait.native_edge == s_gpu.clip_w && s_portrait.color_offset == s_gpu.color_offset) {
+            XfCount capture = {0, 0, 0};
+            /* The target's first clear can precede its clip and format writes. */
+            if (!s_portrait.width) {
+                s_portrait.width = s_portrait.native_edge * NV2A_PORTRAIT_SCALE;
+                portrait_clear(NV097_CLEAR_COLOR_MASK | 1u);
+            }
+            for (i = 0; i < s_xfq_n; i++)
+                xf_rows(&s_xfq_tris[i], s_xfq_tris[i].miny * NV2A_PORTRAIT_SCALE,
+                        1, &capture, &s_portrait);
+            s_portrait.pixels += capture.pixels;
+        }
+        ReleaseSRWLockExclusive(&s_portrait_lock);
+    }
     s_gpu.xf_depth_fail += cnt.depth_fail;
     s_gpu.xf_pixels += cnt.pixels;
     s_gpu.zpass_count += cnt.zpass;
@@ -4191,6 +4280,18 @@ static void bind_texture_ready(const Texture *t)
     ULONGLONG now;
 
     if (try_texture_pack(t,mem)) return;
+    if (t->valid && !t->cube && t->color == 0x0b && w == h && (w == 32 || w == 128) &&
+        t->palette && t->palette_len == 256 && texture_pack_portraits_active()) {
+        RecompTextureSource source = {0};
+        source.address = t->offset;
+        source.format = t->color;
+        source.width = source.height = source.row_texels = w;
+        source.data = mem + t->offset;
+        source.bytes = w * w;
+        source.palette = mem + t->palette;
+        source.palette_entries = t->palette_len;
+        if (pgraph_d3d11_try_portrait(&source)) return;
+    }
 
     if (surf_trace_on())
         surf_note_texture(t->offset, w, h, t->color);
@@ -5906,6 +6007,13 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (batch_dump_flip(s_gpu.flips))
             fprintf(stderr, "  [BATCH] f%u clear 0x%X on surface 0x%08X to 0x%08X%c", s_gpu.flips,
                     param, dma_resolve(s_gpu.color_offset), s_gpu.clear_color, 10);
+        if (portrait_surface()) {
+            AcquireSRWLockExclusive(&s_portrait_lock);
+            if (s_portrait.width && s_portrait.native_edge == s_gpu.clip_w &&
+                s_portrait.color_offset == s_gpu.color_offset)
+                portrait_clear(param);
+            ReleaseSRWLockExclusive(&s_portrait_lock);
+        }
         clear_surface(param);
         /* The software rasteriser's depth buffer: 4 MB cleared at every depth clear, about
          * 2 ms a frame on a Steam Deck, for a rasteriser that is off whenever the translator draws. */

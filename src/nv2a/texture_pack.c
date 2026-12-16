@@ -6,6 +6,7 @@
 #define COBJMACROS
 #endif
 #include "texture_pack.h"
+#include "../kernel/nv2a_portrait.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include <shlobj.h>
 #else
 #include <errno.h>
+#include <stdatomic.h>
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
@@ -449,6 +451,31 @@ static void release_entry(IDirect3DDevice8 *dev,PackEntry *e)
     e->texture->lpVtbl->Release(e->texture); e->texture=NULL;
     g_resident-=e->bytes; e->bytes=0;
 }
+enum { PORTRAIT_SLOTS = 32, PORTRAIT_PALETTE_BYTES = 1024 };
+static struct PortraitEntry {
+    PackEntry image;
+    RecompTextureSource source;
+    uint8_t indices[128 * 128], palette[PORTRAIT_PALETTE_BYTES];
+    uint32_t generation;
+    ULONGLONG retry_at;
+} g_portraits[PORTRAIT_SLOTS];
+static RecompPortraitLoader g_portrait_loader;
+#if defined(_WIN32)
+static volatile LONG g_portrait_generation;
+static uint32_t portrait_generation(void)
+{
+    return (uint32_t)InterlockedCompareExchange(&g_portrait_generation, 0, 0);
+}
+void texture_pack_portrait_changed(void) { InterlockedIncrement(&g_portrait_generation); }
+#else
+static _Atomic uint32_t g_portrait_generation;
+static uint32_t portrait_generation(void) { return atomic_load(&g_portrait_generation); }
+void texture_pack_portrait_changed(void) { atomic_fetch_add(&g_portrait_generation, 1); }
+#endif
+
+void texture_pack_set_portrait_loader(RecompPortraitLoader loader) { g_portrait_loader = loader; }
+int texture_pack_portraits_active(void) { return g_portrait_loader != NULL; }
+
 static int make_room(IDirect3DDevice8 *dev,uint64_t need)
 {
     IDirect3DBaseTexture8 *bound[4]={0};
@@ -467,6 +494,12 @@ static int make_room(IDirect3DDevice8 *dev,uint64_t need)
         }
         for(i=0;i<MEMORY_SOURCES;i++) {
             PackEntry *e=&g_memory[i].entry;
+            int in_use=0;
+            for(stage=0;stage<4;stage++) if(bound[stage]==(IDirect3DBaseTexture8 *)e->texture) in_use=1;
+            if(e->texture && !in_use && (!old || e->used<old->used)) old=e;
+        }
+        for(i=0;i<PORTRAIT_SLOTS;i++) {
+            PackEntry *e=&g_portraits[i].image;
             int in_use=0;
             for(stage=0;stage<4;stage++) if(bound[stage]==(IDirect3DBaseTexture8 *)e->texture) in_use=1;
             if(e->texture && !in_use && (!old || e->used<old->used)) old=e;
@@ -723,6 +756,64 @@ static unsigned source_slot(const RecompTextureSource *s)
     key^=key>>15; key*=0x846ca68bu; key^=key>>16;
     return key & (SOURCE_SLOTS-1);
 }
+int texture_pack_bind_portrait(IDirect3DDevice8 *dev, unsigned stage, const RecompTextureSource *source)
+{
+    struct PortraitEntry *entry;
+    const uint32_t native = source->width;
+    uint32_t generation;
+    RecompTextureSource frozen;
+    uint8_t *pixels;
+    Prepared *prepared;
+    uint32_t edge;
+    int retry = 0;
+
+    if (!g_portrait_loader || source->format != 0x0b ||
+        (native != 32 && native != 128) || source->height != native ||
+        source->row_texels != native || source->stride || source->bytes != native * native ||
+        source->palette_entries != 256 || !source_readable(source))
+        return 0;
+
+    entry = &g_portraits[source_slot(source) & (PORTRAIT_SLOTS - 1)];
+    generation = portrait_generation();
+    if (entry->generation == generation && entry->source.bytes == source->bytes &&
+        entry->source.address == source->address && entry->source.palette == source->palette &&
+        !memcmp(entry->indices, source->data, source->bytes) &&
+        !memcmp(entry->palette, source->palette, sizeof entry->palette)) {
+        if (entry->image.texture) {
+            entry->image.used = ++g_clock;
+            return SUCCEEDED(dev->lpVtbl->SetTexture(dev, stage, (IDirect3DBaseTexture8 *)entry->image.texture));
+        }
+        if (now_ms() < entry->retry_at)
+            return 0;
+    }
+
+    release_entry(dev, &entry->image);
+    entry->source = *source;
+    entry->generation = generation;
+    entry->retry_at = now_ms() + 1000;
+    memcpy(entry->indices, source->data, source->bytes);
+    memcpy(entry->palette, source->palette, sizeof entry->palette);
+    frozen = *source;
+    frozen.data = entry->indices;
+    frozen.palette = entry->palette;
+    edge = native * NV2A_PORTRAIT_SCALE;
+    pixels = malloc((size_t)edge * edge * 4);
+    if (!pixels) return 0;
+    if (!g_portrait_loader(&frozen, pixels)) {
+        free(pixels);
+        return 0;
+    }
+    initialize();
+    prepared = prepare_memory(pixels, edge, edge, 0, &retry);
+    if (!prepared) return 0;
+    retry = commit_prepared(dev, &entry->image, prepared);
+    prepared_free(prepared);
+    if (retry != 1) return 0;
+    if (g_trace) fprintf(stderr, "[PORTRAITS] loaded %ux%u at %08X\n", edge, edge, source->address);
+    entry->image.used = ++g_clock;
+    return SUCCEEDED(dev->lpVtbl->SetTexture(dev, stage, (IDirect3DBaseTexture8 *)entry->image.texture));
+}
+
 /* ---- Background decoding. ------------------------------------------------------------
  * Reading a replacement is a PNG decode and a mip chain: 100 to 350 ms for the big menu art,
  * and done on the render thread at the first bind it stalled every screen change. Workers do
@@ -1098,6 +1189,8 @@ void texture_pack_shutdown(IDirect3DDevice8 *dev)
     g_memory_retired=0;
     g_wide_replay_filter=NULL; g_wide_replay_user=NULL;
     if(dev) for(i=0;i<g_count;i++) release_entry(dev,&g_entries[i]);
+    if(dev) for(i=0;i<PORTRAIT_SLOTS;i++) release_entry(dev,&g_portraits[i].image);
+    memset(g_portraits,0,sizeof g_portraits);
     free(g_entries); g_entries=NULL; g_count=g_capacity=0;
     memset(g_compositors,0,sizeof g_compositors);g_compositor_count=0;
     free(g_wide);g_wide=NULL;g_wide_count=0;

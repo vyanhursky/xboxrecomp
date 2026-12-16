@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nv2a_backend.h"
+#include "nv2a_portrait.h"
 
 #define COLOR_AT 0x10000u
 #define POS_AT   0x60000u
@@ -124,6 +125,27 @@ static void check_capture(uint32_t w,uint32_t h,uint32_t format,int swizzled)
     CHECK(get32(COLOR_AT-4)==0xA5A5A5A5u);
     CHECK(get32(COLOR_AT+bytes)==0xA5A5A5A5u);
 }
+static void check_portrait(uint32_t edge, uint32_t format)
+{
+    static uint32_t bgra[384 * 384];
+    const uint32_t hd = edge * NV2A_PORTRAIT_SCALE;
+    nv2a_portrait_begin(COLOR_AT + 4, edge);
+    check_capture(edge, edge, format, 1);
+    CHECK(!nv2a_portrait_take(edge, (uint8_t *)bgra));
+
+    nv2a_portrait_begin(COLOR_AT, edge);
+    check_capture(edge, edge, format, 1);
+    surface(format, edge, edge, edge * 4, 0, 0, COLOR_AT + 4);
+    CHECK(nv2a_portrait_take(edge, (uint8_t *)bgra));
+    CHECK(bgra[0] == 0x11223344u);
+    CHECK(bgra[12 * hd + 11] == 0x11223344u);
+    CHECK((bgra[12 * hd + 12] & 0xFF000000u) == 0xFF000000u);
+    CHECK((bgra[35 * hd + 35] & 0xFF000000u) == 0xFF000000u);
+    CHECK(bgra[35 * hd + 36] == 0x11223344u);
+    CHECK(bgra[hd * hd - 1] == 0x11223344u);
+    CHECK(!nv2a_portrait_take(edge, (uint8_t *)bgra));
+}
+
 static void excluded(uint32_t format,uint32_t w,uint32_t h,uint32_t pitch,uint32_t x,uint32_t y,uint32_t at)
 {
     uint32_t i;
@@ -148,7 +170,8 @@ int main(void)
     check_a8l8_capture_texture(1);
     check_capture(32,32,0x108,0);
     check_capture(32,32,0x05050228,1);
-    check_capture(128,128,0x07070228,1); /* exact 64 KiB boundary */
+    check_portrait(32,0x05050228);
+    check_portrait(128,0x07070228); /* exact 64 KiB native boundary */
     check_capture(128,32,0x05070228,1); /* rectangular Morton addressing */
     excluded(0x030B0228,2048,8,8192,0,0,COLOR_AT); /* raster width bound */
     excluded(0x0B030228,8,2048,32,0,0,COLOR_AT); /* raster height bound */

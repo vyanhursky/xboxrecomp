@@ -800,11 +800,8 @@ int pgraph_d3d11_method(int subchannel, uint32_t method, uint32_t param)
 static int g_bind_stage;      /* the stage texture binds go to (0..3) */
 static int g_pack_bound[4];
 
-int pgraph_d3d11_try_texture_pack(const RecompTextureSource *source,
-                                RecompTextureSample sample, void *user)
+static int set_replacement_stage(IDirect3DDevice8 *dev, int bound)
 {
-    IDirect3DDevice8 *dev = xbox_GetD3DDevice();
-    int bound = g_pg.initialized && dev && texture_pack_bind(dev, g_bind_stage, source, sample, user);
     g_pack_bound[g_bind_stage] = bound;
     if (bound) {
         dev->lpVtbl->SetTextureStageState(dev, g_bind_stage, 1, 4);
@@ -816,6 +813,21 @@ int pgraph_d3d11_try_texture_pack(const RecompTextureSource *source,
     }
     return bound;
 }
+int pgraph_d3d11_try_texture_pack(const RecompTextureSource *source,
+                                RecompTextureSample sample, void *user)
+{
+    IDirect3DDevice8 *dev = xbox_GetD3DDevice();
+    return set_replacement_stage(dev, g_pg.initialized && dev &&
+                                 texture_pack_bind(dev, g_bind_stage, source, sample, user));
+}
+
+int pgraph_d3d11_try_portrait(const RecompTextureSource *source)
+{
+    IDirect3DDevice8 *dev = xbox_GetD3DDevice();
+    return set_replacement_stage(dev, g_pg.initialized && dev &&
+                                 texture_pack_bind_portrait(dev, g_bind_stage, source));
+}
+
 static IDirect3DBaseTexture8 *g_wide_saved;
 static int g_wide_saving;
 int pgraph_d3d11_wide_slabs(int *dt, unsigned max)

@@ -164,6 +164,19 @@ static void check_quick(void)
         free_page(blocked);
     }
 }
+static int portrait_ready, portrait_requests;
+
+static int load_test_portrait(const RecompTextureSource *source, uint8_t *bgra)
+{
+    const uint8_t *indices = source->data;
+    const uint8_t *palette = source->palette;
+    ++portrait_requests;
+    if (!portrait_ready || indices[1023] != 17 || palette[1023] != 83)
+        return 0;
+    memset(bgra, 0xAB, 96 * 96 * 4);
+    return 1;
+}
+
 int main(void)
 {
     check_sha256();
@@ -561,6 +574,35 @@ int main(void)
 #if defined(_WIN32)
     CoUninitialize();
 #endif
+    {
+        uint8_t indices[1024] = {0}, colors[1024] = {0};
+        RecompTextureSource portrait = {0};
+        portrait.address = 321;
+        portrait.format = 0x0b;
+        portrait.width = portrait.height = portrait.row_texels = 32;
+        portrait.data = indices;
+        portrait.bytes = sizeof indices;
+        portrait.palette = colors;
+        portrait.palette_entries = 256;
+        indices[1023] = 17;
+        colors[1023] = 83;
+        texture_pack_set_portrait_loader(load_test_portrait);
+        assert(!texture_pack_bind_portrait(&device, 0, &portrait));
+        portrait_ready = 1;
+        texture_pack_portrait_changed();
+        assert(texture_pack_bind_portrait(&device, 0, &portrait));
+        texture = (MockTexture *)bound[0];
+        assert(texture->width == 96 && texture->height == 96 && texture->mips[0][0] == 0xAB);
+        assert(texture_pack_bind_portrait(&device, 0, &portrait) && portrait_requests == 2);
+        indices[1023] = 18;
+        assert(!texture_pack_bind_portrait(&device, 0, &portrait) && !bound[0]);
+        indices[1023] = 17;
+        assert(texture_pack_bind_portrait(&device, 0, &portrait));
+        colors[1023] = 84;
+        assert(!texture_pack_bind_portrait(&device, 0, &portrait) && !bound[0]);
+        texture_pack_set_portrait_loader(NULL);
+        texture_pack_shutdown(&device);
+    }
     assert(creates==destroys);
     snprintf(path,sizeof path,"%s/alpha.png",root); remove_file(path);
     for(i=0;i<2;i++) {

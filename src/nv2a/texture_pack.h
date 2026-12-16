@@ -11,6 +11,10 @@ typedef struct RecompTextureSource {
     const void *palette;
     uint32_t palette_entries;
 } RecompTextureSource;
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef int (*RecompTextureSample)(void *user, uint32_t x, uint32_t y, uint32_t *argb);
 /* Render-thread-only, address-scoped host textures. Register copies the BGRA
  * pixels and builds independent-channel mips; 1x–8x, at most 2048px. Owner must
@@ -25,6 +29,15 @@ int texture_pack_memory_register(uint32_t owner,uint32_t address,uint32_t format
         uint32_t native_width,uint32_t native_height,const uint8_t *bgra,uint32_t width,uint32_t height);
 void texture_pack_memory_clear(uint32_t owner);
 int texture_pack_active(void);
+/* The application supplies linear BGRA for an exact 32/128 indexed source at
+ * 3x its native edge, or returns zero for a miss. Register before rendering.
+ * Call changed after publishing art to invalidate cached misses and hits. */
+typedef int (*RecompPortraitLoader)(const RecompTextureSource *source, uint8_t *bgra);
+void texture_pack_set_portrait_loader(RecompPortraitLoader loader);
+void texture_pack_portrait_changed(void);
+int texture_pack_portraits_active(void);
+int texture_pack_bind_portrait(IDirect3DDevice8 *device, unsigned stage,
+                               const RecompTextureSource *source);
 /* Named CPU compositor opt-in declared by a valid enabled pack's [pack]
  * compositor key. Static GPU replacement does not require this marker. */
 int texture_pack_compositor(const char *kind);
@@ -60,4 +73,8 @@ int texture_pack_wide_stretch(unsigned stage);
 const char *texture_pack_stage_id(unsigned stage);
 /* Replacements resident now and the budget they share (cache_mb), in bytes; 0 without a pack. */
 void texture_pack_stats(uint64_t *resident_bytes, uint64_t *budget_bytes);
+
+#ifdef __cplusplus
+}
+#endif
 #endif
