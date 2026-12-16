@@ -821,11 +821,11 @@ int pgraph_d3d11_try_texture_pack(const RecompTextureSource *source,
                                  texture_pack_bind(dev, g_bind_stage, source, sample, user));
 }
 
-int pgraph_d3d11_try_portrait(const RecompTextureSource *source)
+int pgraph_d3d11_try_portrait(const RecompTextureSource *source, uint32_t source_sig)
 {
     IDirect3DDevice8 *dev = xbox_GetD3DDevice();
     return set_replacement_stage(dev, g_pg.initialized && dev &&
-                                 texture_pack_bind_portrait(dev, g_bind_stage, source));
+                                 texture_pack_bind_portrait(dev, g_bind_stage, source, source_sig));
 }
 
 static IDirect3DBaseTexture8 *g_wide_saved;

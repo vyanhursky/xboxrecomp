@@ -457,8 +457,12 @@ static struct PortraitEntry {
     RecompTextureSource source;
     uint8_t indices[128 * 128], palette[PORTRAIT_PALETTE_BYTES];
     uint32_t generation;
-    ULONGLONG retry_at;
 } g_portraits[PORTRAIT_SLOTS];
+static struct PortraitMiss {
+    uint32_t address, edge, source_sig, generation;
+    const void *palette;
+    ULONGLONG retry_at;
+} g_portrait_misses[SOURCE_SLOTS];
 static RecompPortraitLoader g_portrait_loader;
 #if defined(_WIN32)
 static volatile LONG g_portrait_generation;
@@ -474,7 +478,7 @@ void texture_pack_portrait_changed(void) { atomic_fetch_add(&g_portrait_generati
 #endif
 
 void texture_pack_set_portrait_loader(RecompPortraitLoader loader) { g_portrait_loader = loader; }
-int texture_pack_portraits_active(void) { return g_portrait_loader != NULL; }
+int texture_pack_portraits_active(void) { return g_portrait_loader && portrait_generation(); }
 
 static int make_room(IDirect3DDevice8 *dev,uint64_t need)
 {
@@ -756,46 +760,53 @@ static unsigned source_slot(const RecompTextureSource *s)
     key^=key>>15; key*=0x846ca68bu; key^=key>>16;
     return key & (SOURCE_SLOTS-1);
 }
-int texture_pack_bind_portrait(IDirect3DDevice8 *dev, unsigned stage, const RecompTextureSource *source)
+int texture_pack_bind_portrait(IDirect3DDevice8 *dev, unsigned stage,
+                               const RecompTextureSource *source, uint32_t source_sig)
 {
-    struct PortraitEntry *entry;
     const uint32_t native = source->width;
-    uint32_t generation;
+    uint32_t generation = portrait_generation();
+    struct PortraitEntry *entry;
+    struct PortraitMiss *miss;
+    static uint8_t indices[128 * 128], palette[PORTRAIT_PALETTE_BYTES];
+    unsigned slot;
     RecompTextureSource frozen;
     uint8_t *pixels;
     Prepared *prepared;
     uint32_t edge;
     int retry = 0;
 
-    if (!g_portrait_loader || source->format != 0x0b ||
+    if (!g_portrait_loader || !generation || source->format != 0x0b ||
         (native != 32 && native != 128) || source->height != native ||
         source->row_texels != native || source->stride || source->bytes != native * native ||
-        source->palette_entries != 256 || !source_readable(source))
+        source->palette_entries != 256)
         return 0;
 
-    entry = &g_portraits[source_slot(source) & (PORTRAIT_SLOTS - 1)];
-    generation = portrait_generation();
-    if (entry->generation == generation && entry->source.bytes == source->bytes &&
-        entry->source.address == source->address && entry->source.palette == source->palette &&
-        !memcmp(entry->indices, source->data, source->bytes) &&
+    slot = source_slot(source);
+    miss = &g_portrait_misses[slot];
+    if (miss->generation == generation && miss->edge == native && miss->address == source->address &&
+        miss->palette == source->palette && miss->source_sig == source_sig && now_ms() < miss->retry_at)
+        return 0;
+    if (!source_readable(source))
+        return 0;
+
+    entry = &g_portraits[slot & (PORTRAIT_SLOTS - 1)];
+    if (entry->image.texture && entry->generation == generation &&
+        entry->source.bytes == source->bytes && entry->source.address == source->address &&
+        entry->source.palette == source->palette && !memcmp(entry->indices, source->data, source->bytes) &&
         !memcmp(entry->palette, source->palette, sizeof entry->palette)) {
-        if (entry->image.texture) {
-            entry->image.used = ++g_clock;
-            return SUCCEEDED(dev->lpVtbl->SetTexture(dev, stage, (IDirect3DBaseTexture8 *)entry->image.texture));
-        }
-        if (now_ms() < entry->retry_at)
-            return 0;
+        entry->image.used = ++g_clock;
+        return SUCCEEDED(dev->lpVtbl->SetTexture(dev, stage, (IDirect3DBaseTexture8 *)entry->image.texture));
     }
 
-    release_entry(dev, &entry->image);
-    entry->source = *source;
-    entry->generation = generation;
-    entry->retry_at = now_ms() + 1000;
-    memcpy(entry->indices, source->data, source->bytes);
-    memcpy(entry->palette, source->palette, sizeof entry->palette);
+    /* A native texture misses far more often than it matches a saved fighter.
+     * Keep misses out of the GPU cache and reuse the indexed texture's existing signature. */
+    *miss = (struct PortraitMiss){source->address, native, source_sig, generation,
+                                  source->palette, now_ms() + 250};
+    memcpy(indices, source->data, source->bytes);
+    memcpy(palette, source->palette, sizeof palette);
     frozen = *source;
-    frozen.data = entry->indices;
-    frozen.palette = entry->palette;
+    frozen.data = indices;
+    frozen.palette = palette;
     edge = native * NV2A_PORTRAIT_SCALE;
     pixels = malloc((size_t)edge * edge * 4);
     if (!pixels) return 0;
@@ -806,9 +817,15 @@ int texture_pack_bind_portrait(IDirect3DDevice8 *dev, unsigned stage, const Reco
     initialize();
     prepared = prepare_memory(pixels, edge, edge, 0, &retry);
     if (!prepared) return 0;
+    release_entry(dev, &entry->image);
     retry = commit_prepared(dev, &entry->image, prepared);
     prepared_free(prepared);
     if (retry != 1) return 0;
+    entry->source = *source;
+    entry->generation = generation;
+    memcpy(entry->indices, frozen.data, source->bytes);
+    memcpy(entry->palette, frozen.palette, sizeof entry->palette);
+    miss->retry_at = 0;
     if (g_trace) fprintf(stderr, "[PORTRAITS] loaded %ux%u at %08X\n", edge, edge, source->address);
     entry->image.used = ++g_clock;
     return SUCCEEDED(dev->lpVtbl->SetTexture(dev, stage, (IDirect3DBaseTexture8 *)entry->image.texture));
@@ -1191,6 +1208,7 @@ void texture_pack_shutdown(IDirect3DDevice8 *dev)
     if(dev) for(i=0;i<g_count;i++) release_entry(dev,&g_entries[i]);
     if(dev) for(i=0;i<PORTRAIT_SLOTS;i++) release_entry(dev,&g_portraits[i].image);
     memset(g_portraits,0,sizeof g_portraits);
+    memset(g_portrait_misses,0,sizeof g_portrait_misses);
     free(g_entries); g_entries=NULL; g_count=g_capacity=0;
     memset(g_compositors,0,sizeof g_compositors);g_compositor_count=0;
     free(g_wide);g_wide=NULL;g_wide_count=0;

@@ -4262,6 +4262,23 @@ static int try_texture_pack(const Texture *t, const uint8_t *mem)
     return pgraph_d3d11_try_texture_pack(&source,pack_sample,(void *)t);
 }
 
+static int try_portrait_texture(const Texture *t, const uint8_t *mem, uint32_t sig)
+{
+    RecompTextureSource source = {0};
+    uint32_t edge = t->width;
+    if (t->cube || edge != t->height || (edge != 32 && edge != 128) ||
+        t->palette_len != 256 || !texture_pack_portraits_active())
+        return 0;
+    source.address = t->offset;
+    source.format = t->color;
+    source.width = source.height = source.row_texels = edge;
+    source.data = mem + t->offset;
+    source.bytes = edge * edge;
+    source.palette = mem + t->palette;
+    source.palette_entries = t->palette_len;
+    return pgraph_d3d11_try_portrait(&source, sig);
+}
+
 static void bind_texture_ready(const Texture *t)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -4280,18 +4297,6 @@ static void bind_texture_ready(const Texture *t)
     ULONGLONG now;
 
     if (try_texture_pack(t,mem)) return;
-    if (t->valid && !t->cube && t->color == 0x0b && w == h && (w == 32 || w == 128) &&
-        t->palette && t->palette_len == 256 && texture_pack_portraits_active()) {
-        RecompTextureSource source = {0};
-        source.address = t->offset;
-        source.format = t->color;
-        source.width = source.height = source.row_texels = w;
-        source.data = mem + t->offset;
-        source.bytes = w * w;
-        source.palette = mem + t->palette;
-        source.palette_entries = t->palette_len;
-        if (pgraph_d3d11_try_portrait(&source)) return;
-    }
 
     if (surf_trace_on())
         surf_note_texture(t->offset, w, h, t->color);
@@ -4352,16 +4357,17 @@ static void bind_texture_ready(const Texture *t)
             sig = pal_tex_sig(mem + t->offset, n, pal, t->palette_len);
             seen[i].checked_ms = now;
         }
-        /* Unchanged: bind by key. No data, because the translator's own
-         * change check would read indices where it holds ARGB. */
-        if (sig == seen[i].sig
-                && pgraph_d3d11_set_texture_ready(key, NULL, w, h,
-                                                  NV097_TEXFMT_LU_IMAGE_A8R8G8B8))
-            return;
         break;
     }
     if (slot < 0)
         sig = pal_tex_sig(mem + t->offset, n, pal, t->palette_len);
+    if (try_portrait_texture(t, mem, sig))
+        return;
+    /* Unchanged: bind by key. No data, because the translator's own
+     * change check would read indices where it holds ARGB. */
+    if (slot >= 0 && sig == seen[slot].sig &&
+        pgraph_d3d11_set_texture_ready(key, NULL, w, h, NV097_TEXFMT_LU_IMAGE_A8R8G8B8))
+        return;
 
     idx = (uint8_t *)malloc(n);
     argb = (uint32_t *)malloc((size_t)n * 4);

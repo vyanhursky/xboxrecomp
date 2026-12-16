@@ -31,13 +31,14 @@ void texture_pack_memory_clear(uint32_t owner);
 int texture_pack_active(void);
 /* The application supplies linear BGRA for an exact 32/128 indexed source at
  * 3x its native edge, or returns zero for a miss. Register before rendering.
- * Call changed after publishing art to invalidate cached misses and hits. */
+ * Call changed when the first stored portrait is available or new art is published. */
 typedef int (*RecompPortraitLoader)(const RecompTextureSource *source, uint8_t *bgra);
 void texture_pack_set_portrait_loader(RecompPortraitLoader loader);
 void texture_pack_portrait_changed(void);
 int texture_pack_portraits_active(void);
+/* source_sig is only a hint for a recent miss. A hit always matches exact bytes. */
 int texture_pack_bind_portrait(IDirect3DDevice8 *device, unsigned stage,
-                               const RecompTextureSource *source);
+                               const RecompTextureSource *source, uint32_t source_sig);
 /* Named CPU compositor opt-in declared by a valid enabled pack's [pack]
  * compositor key. Static GPU replacement does not require this marker. */
 int texture_pack_compositor(const char *kind);

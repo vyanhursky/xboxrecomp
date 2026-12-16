@@ -34,7 +34,7 @@ void pgraph_d3d11_init(void);
 void pgraph_d3d11_shutdown(void);
 int pgraph_d3d11_try_texture_pack(const RecompTextureSource *source,
                                 RecompTextureSample sample, void *user);
-int pgraph_d3d11_try_portrait(const RecompTextureSource *source);
+int pgraph_d3d11_try_portrait(const RecompTextureSource *source, uint32_t source_sig);
 /* Widescreen side slabs of the stage-0 source (texture_pack_wide_slabs). wide_bind puts slab
  * `slab` on stage 0, remembering what was bound the first time; wide_end puts that back. */
 int pgraph_d3d11_wide_slabs(int *dt, unsigned max);
