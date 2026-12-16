@@ -75,6 +75,14 @@ static DWORD WINAPI refresh_summary(LPVOID unused)
     return 0;
 }
 
+static DWORD WINAPI raise_other_bit(LPVOID unused)
+{
+    (void)unused;
+    SetEvent(concurrent_start);
+    xbox_Nv2aIntrRaise(PTIMER, 1);
+    return 0;
+}
+
 static DWORD WINAPI ack_and_raise(LPVOID unused)
 {
     (void)unused;
@@ -86,12 +94,12 @@ static DWORD WINAPI ack_and_raise(LPVOID unused)
     return 0;
 }
 
-static void overlap(LPTHREAD_START_ROUTINE operation)
+static void overlap(LPTHREAD_START_ROUTINE operation, LPTHREAD_START_ROUTINE competing)
 {
     InterlockedExchange(&armed, 1);
     HANDLE first = CreateThread(NULL, 0, operation, NULL, 0, NULL);
     CHECK(first && WaitForSingleObject(paused, 3000) == WAIT_OBJECT_0);
-    HANDLE concurrent = CreateThread(NULL, 0, ack_and_raise, NULL, 0, NULL);
+    HANDLE concurrent = CreateThread(NULL, 0, competing, NULL, 0, NULL);
     CHECK(concurrent && WaitForSingleObject(concurrent_start, 3000) == WAIT_OBJECT_0);
     DWORD before_resume = WaitForSingleObject(concurrent, 50);
     SetEvent(resume);
@@ -115,13 +123,19 @@ int main(void)
     xbox_Nv2aIntrEnable(PGRAPH + ENABLE, UINT32_MAX, 0x100000u);
     xbox_Nv2aIntrEnable(PCRTC + ENABLE, UINT32_MAX, 1);
     xbox_Nv2aIntrRaise(PCRTC, 1);
-    xbox_Nv2aIntrRaise(PTIMER, 1);
+
+    /* Concurrent producers of separate bits in the same word both latch. */
+    pause_read = PTIMER;
+    overlap(raise_pending, raise_other_bit);
+    pause_read = 0;
+    CHECK(xbox_Nv2aIntrRead(PTIMER) == 3);
+    xbox_Nv2aIntrAck(PTIMER, 2);
     CHECK(reg_read(PMC) == (CRTC_SUMMARY | TIMER_SUMMARY));
 
     /* Pause the raise after reading bit 0. An acknowledgement must not be
      * undone when the raise stores the different bit in that same word. */
     pause_read = PTIMER;
-    overlap(raise_pending);
+    overlap(raise_pending, ack_and_raise);
     pause_read = 0;
     CHECK(xbox_Nv2aIntrRead(PTIMER) == 2);
     CHECK(reg_read(PMC) == (CRTC_SUMMARY | TIMER_SUMMARY | GRAPH_SUMMARY));
@@ -132,7 +146,7 @@ int main(void)
      * before an acknowledgement and another unit's raise publish theirs. */
     xbox_Nv2aIntrRaise(PTIMER, 1);
     pause_write = PMC;
-    overlap(refresh_summary);
+    overlap(refresh_summary, ack_and_raise);
     pause_write = 0;
     CHECK(xbox_Nv2aIntrRead(PTIMER) == 0);
     CHECK(reg_read(PMC) == (CRTC_SUMMARY | GRAPH_SUMMARY));
