@@ -13,6 +13,7 @@ set(dir ${CMAKE_CURRENT_BINARY_DIR})
 
 # Open, write, close, parse.
 add_test(NAME apu_wav_format COMMAND apu_wav_test format ${dir}/format.wav)
+add_test(NAME apu_wav_surround COMMAND apu_wav_test surround ${dir}/surround.wav)
 # A cap stops the file at the cap.
 add_test(NAME apu_wav_cap COMMAND apu_wav_test cap ${dir}/cap.wav)
 

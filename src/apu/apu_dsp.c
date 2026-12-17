@@ -8,7 +8,7 @@
  * For initial audio, we bypass the DSP entirely:
  * - VP mixbins are passed directly to the EP output
  * - GP effects processing is skipped
- * - The EP just copies mixbin 0/1 (front L/R) to the monitor buffer
+ * - Speaker mixbins can also be carried directly to the host as 5.1 PCM
  *
  * This gives us basic voice playback without effects. The DSP can be
  * connected later for reverb, EQ, and other processing.
@@ -304,6 +304,14 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d,
             } else {
                 left = mixbins[0][i];
                 right = mixbins[1][i];
+            }
+            if (d->monitor.surround_output || d->monitor.surround_capture) {
+                for (int speaker = 0; speaker < APU_SURROUND_CHANNELS; ++speaker) {
+                    float sample = mixbins[speaker][i];
+                    if (sample > 1.0f) sample = 1.0f;
+                    if (sample < -1.0f) sample = -1.0f;
+                    d->monitor.surround_buf[off + i][speaker] = (int16_t)(sample * 32767.0f);
+                }
             }
             /* Clamp to [-1, 1] range */
             if (left > 1.0f) left = 1.0f;

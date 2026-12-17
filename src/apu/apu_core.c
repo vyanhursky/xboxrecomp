@@ -608,17 +608,26 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     d->monitor.queued_bytes_low = 1024;
     d->monitor.queued_bytes_high = 3072;
 
-    /* RECOMP_AUDIO_WAV=<path>: dump exactly what the device is given,
-     * capped at RECOMP_AUDIO_WAV_SECS seconds when that is set. */
+    /* Try XAudio2 first (lower latency). The diagnostic capture can take
+     * the six speaker bins even when the local device plays stereo. */
+    int backend_active = xa2_init();
+#ifdef _WIN32
+    d->monitor.surround_output = xa2_output_channels() == APU_SURROUND_CHANNELS;
+#endif
     {
         const char *wav = getenv("RECOMP_AUDIO_WAV");
         const char *secs = getenv("RECOMP_AUDIO_WAV_SECS");
-        if (wav && *wav)
-            apu_wav_open(wav, secs ? atof(secs) : 0.0);
+        const char *force = getenv("RECOMP_AUDIO_WAV_51");
+        if (wav && *wav) {
+            double cap = secs ? atof(secs) : 0.0;
+            if (d->monitor.surround_output || (force && !strcmp(force, "1")))
+                d->monitor.surround_capture = apu_wav_open_surround(wav, cap);
+            else
+                apu_wav_open(wav, cap);
+        }
     }
 
-    /* Try XAudio2 first (lower latency) */
-    if (xa2_init()) {
+    if (backend_active) {
         /* Pacing marks in samples (xa2_pacing_marks): high is all the
          * device buffers, capped so a period submitted below it never
          * fills a buffer the voice has no slot for; low is half of it. */
@@ -916,15 +925,15 @@ static void hs_submit(int n, int ok, int q)
     }
 }
 
-/* Saturating add of a 16-bit stereo block into another. */
-static void mix_into(int16_t dst[][2], const int16_t src[][2], int n)
+/* Add stereo sources to the front pair, with either output stride. */
+static void mix_into(int16_t *dst, int channels, const int16_t src[][2], int n)
 {
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++, dst += channels) {
         for (int c = 0; c < 2; c++) {
-            int32_t v = (int32_t)dst[i][c] + src[i][c];
+            int32_t v = (int32_t)dst[c] + src[i][c];
             if (v > 32767)  v = 32767;
             if (v < -32768) v = -32768;
-            dst[i][c] = (int16_t)v;
+            dst[c] = (int16_t)v;
         }
     }
 }
@@ -1052,8 +1061,18 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
      * has to start from silence. */
     memset(d->monitor.frame_buf, 0, sizeof(d->monitor.frame_buf));
 
+    int surround = d->monitor.surround_output || d->monitor.surround_capture;
+    int16_t *surround_pcm = &d->monitor.surround_buf[0][0];
+    if (surround && d->monitor.point == MCPX_APU_DEBUG_MON_VP) {
+        for (int i = 0; i < MIXER_FRAME_SAMPLES; ++i) {
+            d->monitor.surround_buf[i][0] = period[i][0];
+            d->monitor.surround_buf[i][1] = period[i][1];
+        }
+    }
     if (g_audio_muted) {
         memset(period, 0, sizeof(period));
+        if (surround)
+            memset(d->monitor.surround_buf, 0, sizeof(d->monitor.surround_buf));
     } else {
         memset(extra, 0, sizeof(extra));
         if (g_test_tone.active) {
@@ -1067,13 +1086,16 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
             }
         }
         mixer_render(extra, MIXER_FRAME_SAMPLES);
-        mix_into(period, (const int16_t (*)[2])extra, MIXER_FRAME_SAMPLES);
+        mix_into(&period[0][0], 2, extra, MIXER_FRAME_SAMPLES);
+        if (surround)
+            mix_into(surround_pcm, APU_SURROUND_CHANNELS, extra, MIXER_FRAME_SAMPLES);
     }
 
     /* A period dropped while pacing is stalled never reaches the device,
      * so it stays out of the dump too. */
     if (!(xa2_is_active() && d->pace_stalled)) {
-        apu_wav_write((const int16_t *)period, MIXER_FRAME_SAMPLES);
+        apu_wav_write(d->monitor.surround_capture ? surround_pcm : &period[0][0],
+                      MIXER_FRAME_SAMPLES);
         apu_fork_tap(d, (const int16_t (*)[2])period, MIXER_FRAME_SAMPLES);
     } else {
         g_xa2_dropped++;
@@ -1082,7 +1104,7 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
     if (xa2_is_active()) {
         if (!d->pace_stalled) {
             int q = hs_poll();
-            int ok = xa2_submit_samples((const int16_t *)period,
+            int ok = xa2_submit_samples(d->monitor.surround_output ? surround_pcm : &period[0][0],
                                         MIXER_FRAME_SAMPLES);
             if (!ok)
                 g_xa2_dropped++;
@@ -1095,10 +1117,11 @@ void mcpx_apu_monitor_frame(MCPXAPUState *d)
                 g_xa2_starved += u - last_underruns;
             last_underruns = u;
         }
-        return;
-    }
-    if (g_waveout.initialized)
+    } else if (g_waveout.initialized) {
         waveout_submit(d, (const int16_t (*)[2])period);
+    }
+    if (surround)
+        memset(d->monitor.surround_buf, 0, sizeof(d->monitor.surround_buf));
 }
 
 /* ============================================================

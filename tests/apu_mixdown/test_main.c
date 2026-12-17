@@ -71,6 +71,26 @@ int main(void)
              "which is the behaviour this change replaces.");
     }
 
+    /* A separate one-speaker impulse per sample crosses the DSP boundary
+     * in speaker order. A send in bin 10 must never appear on a speaker. */
+    memset(mixbins, 0, sizeof mixbins);
+    d->monitor.surround_capture = true;
+    d->ep_frame_div = 3;
+    for (b = 0; b < APU_SURROUND_CHANNELS; ++b)
+        mixbins[b][b] = 0.5f;
+    mixbins[10][7] = 0.5f;
+    mcpx_apu_dsp_frame(d, mixbins);
+    for (i = 0; i < NUM_SAMPLES_PER_FRAME; ++i) {
+        for (b = 0; b < APU_SURROUND_CHANNELS; ++b) {
+            if (d->monitor.surround_buf[3 * NUM_SAMPLES_PER_FRAME + i][b] !=
+                (i == b ? 16383 : 0)) {
+                fprintf(stderr, "FAIL: 5.1 impulse %d on channel %d\n", i, b);
+                free(d);
+                return 1;
+            }
+        }
+    }
+    puts("PASS: six isolated speaker impulses in PCM order.");
     free(d);
     return 0;
 }

@@ -24,6 +24,7 @@
 #include "apu_shim.h"
 #include "apu_regs.h"
 #include "apu_debug.h"
+#include "apu_output.h"
 
 /* ============================================================
  * DSP CPU registers
@@ -525,6 +526,8 @@ struct MCPXAPUState {
     struct {
         McpxApuDebugMonitorPoint point;
         int16_t frame_buf[256][2];
+        int16_t surround_buf[256][APU_SURROUND_CHANNELS];
+        bool surround_output, surround_capture;
         void *stream; /* SDL_AudioStream* - stubbed */
         int queued_bytes_low, queued_bytes_high;
     } monitor;
