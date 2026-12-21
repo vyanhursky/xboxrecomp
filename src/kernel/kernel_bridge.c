@@ -3484,24 +3484,34 @@ static void nv2a_wr(uint32_t off, uint32_t v)
  * only across register access through the raw page hooks. No logging, guest
  * dispatch or access to protected pages may run while it is held. The paced
  * vblank path keeps its separate plain-memory handshake. */
+#ifdef _WIN32
+/* A time-critical interrupt thread can otherwise keep a preempted owner
+ * off the shared guest CPU. A contending thread must be able to park. */
+static SRWLOCK g_nv2a_intr_lock = SRWLOCK_INIT;
+
+static void nv2a_intr_lock(void)
+{
+    AcquireSRWLockExclusive(&g_nv2a_intr_lock);
+}
+
+static void nv2a_intr_unlock(void)
+{
+    ReleaseSRWLockExclusive(&g_nv2a_intr_lock);
+}
+#else
 static volatile LONG g_nv2a_intr_lock;
 
 static void nv2a_intr_lock(void)
 {
-    while (InterlockedCompareExchange(&g_nv2a_intr_lock, 1, 0)) {
-#ifdef _WIN32
-        if (!SwitchToThread())
-            Sleep(1);
-#else
+    while (InterlockedCompareExchange(&g_nv2a_intr_lock, 1, 0))
         sched_yield();
-#endif
-    }
 }
 
 static void nv2a_intr_unlock(void)
 {
     InterlockedExchange(&g_nv2a_intr_lock, 0);
 }
+#endif
 
 /* Compute and publish PMC_INTR_0 while holding the same lock as the changes
  * it summarizes. A refresh cannot overwrite a newer summary after unlocking. */
