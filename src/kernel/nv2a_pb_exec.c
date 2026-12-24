@@ -625,6 +625,8 @@ static uint32_t s_cmb_fc[2];
  * once). 0 returns to RECOMP_FLIP_HZ. */
 static volatile LONG s_flip_hz_override;
 void xbox_Nv2aSetFlipHz(int hz) { InterlockedExchange(&s_flip_hz_override, hz > 0 ? hz : 0); }
+static volatile LONG s_host_frame_limit;
+void xbox_Nv2aSetHostFrameLimit(int hz) { InterlockedExchange(&s_host_frame_limit, hz); }
 
 /* RECOMP_PRESENT_PACING=1: where the executor's time goes, per frame. A frame
  * runs from one FLIP_STALL to the next. "batch" is draw_primitive (all of it),
@@ -753,7 +755,8 @@ static void exec_timing_frame(LONGLONG flip_at, LONGLONG sleep, LONGLONG present
 static void flip_pace(void)
 {
     static int env_hz = -1;
-    int hz;
+    static int last_hz = 0;
+    int host_limit, hz;
     static LARGE_INTEGER freq, next;
     LARGE_INTEGER now;
     LONGLONG period;
@@ -763,9 +766,13 @@ static void flip_pace(void)
         env_hz = e && *e ? atoi(e) : 60;
         QueryPerformanceFrequency(&freq);
     }
-    hz = env_hz;
-    if (hz > 0 && s_flip_hz_override)
-        hz = (int)s_flip_hz_override;
+    host_limit = (int)s_host_frame_limit;
+    hz = (int)s_flip_hz_override;
+    hz = host_limit ? host_limit : (env_hz > 0 && hz ? hz : env_hz);
+    if (hz != last_hz) {
+        next.QuadPart = 0;
+        last_hz = hz;
+    }
     if (hz <= 0)
         return;
     period = freq.QuadPart / hz;

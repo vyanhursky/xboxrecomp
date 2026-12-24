@@ -3,6 +3,7 @@
 #include "d3d8_internal.h"
 #include "d3d8_present.h"
 #include <d3dcompiler.h>
+#include <dxgi1_5.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,8 @@ static UINT g_canvas_num, g_canvas_den;
 static volatile LONG g_keep_aspect = 1;
 static volatile LONG g_aspect_num = 4, g_aspect_den = 3;
 static volatile LONG g_vsync = -1;
+static volatile LONG g_high_refresh;
+static UINT g_vrr_flags;
 static volatile LONG g_linear = 1;          /* d3d8_present_set_filter_mode: 0, 1 or 2 */
 static UINT g_game_width, g_game_height;
 
@@ -71,6 +74,26 @@ void d3d8_present_set_vsync(int vsync)
     InterlockedExchange(&g_vsync, vsync < 0 ? -1 : vsync ? 1 : 0);
 }
 
+void d3d8_present_request_vrr(void)
+{
+    IDXGIFactory5 *factory = NULL;
+    BOOL supported = FALSE;
+    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory5, (void **)&factory))) {
+        if (SUCCEEDED(IDXGIFactory5_CheckFeatureSupport(factory, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                        &supported, sizeof(supported))) && supported)
+            g_vrr_flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        IDXGIFactory5_Release(factory);
+    }
+}
+
+void d3d8_present_set_high_refresh(int enabled)
+{
+    InterlockedExchange(&g_high_refresh, !!enabled);
+}
+
+int d3d8_present_high_refresh(void) { return g_high_refresh != 0; }
+UINT d3d8_present_swap_chain_flags(void) { return g_vrr_flags; }
+
 void d3d8_present_set_linear_filter(int linear)
 {
     InterlockedExchange(&g_linear, linear ? 1 : 0);
@@ -113,6 +136,7 @@ static unsigned present_refresh_hz(void)
 int d3d8_present_sync_interval(void)
 {
     LONG vsync = g_vsync;
+    if (d3d8_present_high_refresh()) return 0;
     if (vsync <= 0) return (int)vsync;
     return (int)d3d8_present_interval_for(present_refresh_hz());
 }
@@ -418,7 +442,10 @@ static HRESULT present_follow_window(void)
          * the context they ran on, so nothing else holds it. */
         ID3D11RenderTargetView_Release(g_window_rtv);
         g_window_rtv = NULL;
-        hr = IDXGISwapChain_ResizeBuffers(swap_chain, 0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        DXGI_SWAP_CHAIN_DESC desc;
+        hr = IDXGISwapChain_GetDesc(swap_chain, &desc);
+        if (SUCCEEDED(hr))
+            hr = IDXGISwapChain_ResizeBuffers(swap_chain, 0, width, height, DXGI_FORMAT_UNKNOWN, desc.Flags);
         if (FAILED(hr)) {
             fprintf(stderr, "D3D8: ResizeBuffers(%ux%u) failed: 0x%08lX\n", width, height, hr);
             return hr;

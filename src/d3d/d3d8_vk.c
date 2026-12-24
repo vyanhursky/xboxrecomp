@@ -98,6 +98,7 @@ void d3d8_vk_set_cache_dir(const char *dir)
 
 static unsigned s_render_scale = 1;
 static int      s_scaling, s_keep_aspect = 1, s_linear = 1, s_vsync;
+static volatile LONG s_high_refresh;
 static unsigned s_aspect_num = 4, s_aspect_den = 3;
 /* Widescreen canvas (d3d8_present.h): the title's target widened to num:den. */
 static unsigned s_canvas_num, s_canvas_den;
@@ -115,6 +116,14 @@ void d3d8_present_set_aspect(int keep, unsigned num, unsigned den)
     if (num && den) { s_aspect_num = num; s_aspect_den = den; }
 }
 void d3d8_present_set_vsync(int vsync)             { s_vsync = vsync; }
+void d3d8_present_set_high_refresh(int enabled)
+{
+    InterlockedExchange(&s_high_refresh, enabled != 0);
+}
+int d3d8_present_high_refresh(void)
+{
+    return InterlockedCompareExchange(&s_high_refresh, 0, 0) != 0;
+}
 void d3d8_present_set_linear_filter(int linear)    { s_linear = linear; }
 void d3d8_present_set_filter_mode(int mode)        { s_linear = mode < 0 ? 0 : mode > 2 ? 2 : mode; }
 
@@ -255,6 +264,7 @@ static struct {
     VkSwapchainKHR   swap;
     VkImage          swap_img[8];
     uint32_t         swap_n;
+    int              swap_high_refresh;
     VkExtent2D       swap_ext;
     VkFormat         swap_fmt;
     /* The overlay's pass and, per swap-chain image, what it draws into. */
@@ -2847,9 +2857,16 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *s, const RECT *src, const
     frame_begin();
     pass_end();
 
-    if (vk.surface && !vk.swap)
+    int drawable = 1;
+    if (vk.surface && s_have_host && s_host.drawable_size) {
+        int w = 0, h = 0;
+        s_host.drawable_size(&w, &h, s_host.user);
+        drawable = w > 0 && h > 0;
+    }
+    if (vk.surface && drawable &&
+        (!vk.swap || vk.swap_high_refresh != d3d8_present_high_refresh()))
         swapchain_make();
-    if (vk.swap) {
+    if (vk.swap && drawable) {
         /* A short wait: a covered or minimised window may have no image to
          * give, and the title must keep running at its own pace regardless. */
         LARGE_INTEGER qa, qb;
@@ -3267,34 +3284,25 @@ static void swapchain_make(void)
     VkPresentModeKHR modes[16];
     uint32_t nf = 64, nm = 16, i;
     VkSwapchainKHR old = vk.swap;
+    VkResult result;
+    int high_refresh = d3d8_present_high_refresh();
     int w = 0, h = 0;
 
     if (!vk.surface)
         return;
-    VKC(vkDeviceWaitIdle(vk.dev));
-    if (vk.slot) {
-        int k;
-        for (k = 0; k < FRAME_SLOTS; k++) {
-            FrameSlot *sl = &vk.slot[k];
-            if (sl->pending && sl->seq > g_submits_done)
-                g_submits_done = sl->seq;
-            sl->pending = 0;
-            slot_free_retired(sl);
-        }
+    if (s_have_host && s_host.drawable_size) {
+        s_host.drawable_size(&w, &h, s_host.user);
+        if (w <= 0 || h <= 0)
+            return;
     }
-    {
-        int k;
-        for (k = 0; k < 8; k++)
-            if (vk.rdone[k]) {
-                vkDestroySemaphore(vk.dev, vk.rdone[k], NULL);
-                vk.rdone[k] = VK_NULL_HANDLE;
-            }
-    }
-    overlay_release();
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, vk.surface, &caps) != VK_SUCCESS)
         return;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, vk.surface, &nf, fmts);
-    vkGetPhysicalDeviceSurfacePresentModesKHR(vk.phys, vk.surface, &nm, modes);
+    result = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, vk.surface, &nf, fmts);
+    if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || !nf)
+        return;
+    result = vkGetPhysicalDeviceSurfacePresentModesKHR(vk.phys, vk.surface, &nm, modes);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+        return;
 
     ci.surface = vk.surface;
     ci.imageFormat = fmts[0].format;
@@ -3307,11 +3315,8 @@ static void swapchain_make(void)
             break;
         }
     }
-    overlay_format(ci.imageFormat);
     ci.imageExtent = caps.currentExtent;
     if (caps.currentExtent.width == 0xFFFFFFFFu) {
-        if (s_have_host && s_host.drawable_size)
-            s_host.drawable_size(&w, &h, s_host.user);
         ci.imageExtent.width = (uint32_t)(w > 0 ? w : 1280);
         ci.imageExtent.height = (uint32_t)(h > 0 ? h : 960);
     }
@@ -3335,7 +3340,16 @@ static void swapchain_make(void)
      * about 40 frames a second. An unknown rate (0) does not sync either, as
      * on Windows: SDL's X11 driver under Xwayland reports none. */
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    {
+    if (high_refresh) {
+        for (i = 0; i < nm; i++) {
+            if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                ci.presentMode = modes[i];
+                break;
+            }
+            if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR)
+                ci.presentMode = modes[i];
+        }
+    } else {
         unsigned hz = (s_have_host && s_host.refresh_hz) ? s_host.refresh_hz(s_host.user) : 0;
         unsigned k = (hz + 30) / 60, nearest = k * 60;
         unsigned off = hz > nearest ? hz - nearest : nearest - hz;
@@ -3352,24 +3366,58 @@ static void swapchain_make(void)
     }
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = old;
-    if (vkCreateSwapchainKHR(vk.dev, &ci, NULL, &vk.swap) != VK_SUCCESS) {
-        vk.swap = VK_NULL_HANDLE;
-        LOG("could not create a swap chain; drawing without presenting");
-    } else {
+    VKC(vkDeviceWaitIdle(vk.dev));
+    if (vk.slot) {
+        for (i = 0; i < FRAME_SLOTS; i++) {
+            FrameSlot *sl = &vk.slot[i];
+            if (sl->pending && sl->seq > g_submits_done)
+                g_submits_done = sl->seq;
+            sl->pending = 0;
+            slot_free_retired(sl);
+        }
+    }
+    for (i = 0; i < 8; i++) {
+        if (vk.rdone[i]) {
+            vkDestroySemaphore(vk.dev, vk.rdone[i], NULL);
+            vk.rdone[i] = VK_NULL_HANDLE;
+        }
+    }
+    overlay_release();
+    overlay_format(ci.imageFormat);
+
+    result = vkCreateSwapchainKHR(vk.dev, &ci, NULL, &vk.swap);
+    if (old)
+        vkDestroySwapchainKHR(vk.dev, old, NULL);
+    if (result != VK_SUCCESS && high_refresh && ci.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+        ci.oldSwapchain = VK_NULL_HANDLE;
+        ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        result = vkCreateSwapchainKHR(vk.dev, &ci, NULL, &vk.swap);
+    }
+    if (result == VK_SUCCESS) {
         vk.swap_n = 8;
-        vkGetSwapchainImagesKHR(vk.dev, vk.swap, &vk.swap_n, vk.swap_img);
-        for (i = 0; i < vk.swap_n && i < 8; i++)
-            if (!vk.rdone[i]) {
-                VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-                VKC(vkCreateSemaphore(vk.dev, &sci, NULL, &vk.rdone[i]));
-            }
+        result = vkGetSwapchainImagesKHR(vk.dev, vk.swap, &vk.swap_n, vk.swap_img);
+        if (result != VK_SUCCESS || !vk.swap_n) {
+            vkDestroySwapchainKHR(vk.dev, vk.swap, NULL);
+            result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (result != VK_SUCCESS) {
+        vk.swap = VK_NULL_HANDLE;
+        LOG("could not create a swap chain (%d); drawing without presenting", (int)result);
+    } else {
+        for (i = 0; i < vk.swap_n; i++) {
+            VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            VKC(vkCreateSemaphore(vk.dev, &sci, NULL, &vk.rdone[i]));
+        }
+        vk.swap_high_refresh = high_refresh;
         vk.swap_ext = ci.imageExtent;
         vk.swap_fmt = ci.imageFormat;
         LOG("swap chain %ux%u, %u images, present mode %d", ci.imageExtent.width,
             ci.imageExtent.height, vk.swap_n, (int)ci.presentMode);
+        if (high_refresh)
+            LOG("experimental frame rate bypasses the VSync setting%s",
+                ci.presentMode == VK_PRESENT_MODE_FIFO_KHR ? "; the surface is using FIFO synchronization" : "");
     }
-    if (old)
-        vkDestroySwapchainKHR(vk.dev, old, NULL);
 }
 
 static int device_make(void)

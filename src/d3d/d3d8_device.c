@@ -18,6 +18,7 @@
 #include "d3d8_internal.h"
 #include "d3d8_present.h"
 #include "d3d8_readback.h"
+#include <dxgi1_5.h>
 #include <stdio.h>
 #include <string.h>
 #include "recomp_exit_hook.h"
@@ -277,7 +278,16 @@ static HRESULT d3d8_present(void)
         {
             LARGE_INTEGER t0, t1, f;
             QueryPerformanceCounter(&t0);
-            hr = IDXGISwapChain_Present(g_device_state.swap_chain, (UINT)vsync, 0);
+            UINT flags = 0;
+            if (!vsync && d3d8_present_high_refresh() && d3d8_present_swap_chain_flags()) {
+                DXGI_SWAP_CHAIN_DESC desc;
+                BOOL exclusive = FALSE;
+                if (SUCCEEDED(IDXGISwapChain_GetFullscreenState(g_device_state.swap_chain, &exclusive, NULL)) &&
+                    !exclusive && SUCCEEDED(IDXGISwapChain_GetDesc(g_device_state.swap_chain, &desc)) &&
+                    (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
+                    flags = DXGI_PRESENT_ALLOW_TEARING;
+            }
+            hr = IDXGISwapChain_Present(g_device_state.swap_chain, (UINT)vsync, flags);
             QueryPerformanceCounter(&t1);
             QueryPerformanceFrequency(&f);
             d3d8_present_note_block((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart);
@@ -476,6 +486,8 @@ static HRESULT d3d11_create_device_and_swap_chain(
         DXGI_SWAP_CHAIN_DESC flip = scd;
         flip.BufferCount = 2;
         flip.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (flip.Windowed)
+            flip.Flags |= d3d8_present_swap_chain_flags();
         hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, create_flags,
                                            NULL, 0, D3D11_SDK_VERSION, &flip, &state->swap_chain,
                                            &state->d3d11_device, &feature_level,

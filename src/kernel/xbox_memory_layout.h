@@ -193,6 +193,8 @@ volatile uint32_t *xbox_Nv2aRegPtr(uint32_t offset);
 uint32_t xbox_Nv2aFrameCountersOwned(void);
 /* Pace FLIP_STALL at `hz` instead of RECOMP_FLIP_HZ; 0 restores it. */
 void xbox_Nv2aSetFlipHz(int hz);
+/* Optional host override: -1 uncapped, 0 normal pacing, positive for a cap. */
+void xbox_Nv2aSetHostFrameLimit(int hz);
 
 /* Tell the runtime where the display framebuffer is (from AvSetDisplayMode). */
 void xbox_SetDisplayFramebuffer(uint32_t fb_va, uint32_t pitch);
