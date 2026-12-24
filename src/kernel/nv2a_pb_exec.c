@@ -25,6 +25,7 @@
  * <prefix>NNN.bmp, so the result can be looked at without a display.
  */
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -4556,7 +4557,7 @@ static void draw_primitive_body(void)
     if (!s_gpu.prim || !s_gpu.idx_count)
         return;
     s_gpu.draws++;
-    if ((s_gpu.draws % 200) == 0)
+    if ((s_gpu.draws % 200) == 0 && pb_exec_verbose())
         fprintf(stderr, "  [GPU] draw #%u\n", s_gpu.draws);
     s_gpu.verts += s_gpu.idx_count;
 
@@ -5600,13 +5601,52 @@ int nv2a_pb_exec_flip_poll(void)
     return xbox_FlipHoldPoll(&s_flip_hold, c, now, ok);
 }
 
+/* A slow stderr sink can hold the executor up at every line. Batch
+ * the periodic report locally so other diagnostics still write immediately. */
+typedef struct {
+    size_t length;
+    char text[32768];
+} PbExecReport;
+
+static void pb_report_write(PbExecReport *report)
+{
+    if (report->length) {
+        fwrite(report->text, 1, report->length, stderr);
+        report->length = 0;
+    }
+}
+
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static void pb_report_printf(PbExecReport *report, const char *format, ...)
+{
+    size_t room = sizeof report->text - report->length;
+    va_list args;
+    int count;
+
+    va_start(args, format);
+    count = vsnprintf(report->text + report->length, room, format, args);
+    va_end(args);
+    if (count >= 0 && (size_t)count < room) {
+        report->length += (size_t)count;
+        return;
+    }
+
+    /* Verbose reports may exceed the buffer. Keep the full output in order. */
+    pb_report_write(report);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+}
+
 /* The hold's line in the periodic [GPU] report, then reset. */
-static void flip_hold_report(void)
+static void flip_hold_report(PbExecReport *report)
 {
     XboxFlipHold *h = &s_flip_hold;
     if (nv2a_pb_exec_flip_pacing() == 0)
         return;
-    fprintf(stderr, "[GPU] flip hold: holds %u held_ms %.1f hold_timeouts %u"
+    pb_report_printf(report, "[GPU] flip hold: holds %u held_ms %.1f hold_timeouts %u"
             " clock_stops %u iv0 %u iv1 %u iv2 %u iv3 %u nonop %u"
             " counters_owned %u\n", h->holds, h->held_ns / 1e6, h->timeouts,
             h->clock_stops, h->iv[0], h->iv[1], h->iv[2], h->iv[3], h->nonop,
@@ -6554,6 +6594,9 @@ static void peek_chain(void)
 
 void nv2a_pb_exec_report(void)
 {
+    PbExecReport report;
+    report.length = 0;
+
     peek_addresses();
     peek_chain();
     if (getenv("RECOMP_FIND_NAN")) {
@@ -6574,47 +6617,49 @@ void nv2a_pb_exec_report(void)
         static unsigned long last_ms;
         unsigned long now = (unsigned long)(clock() * 1000.0 / CLOCKS_PER_SEC);
         if (last_ms && now > last_ms)
-            fprintf(stderr, "[GPU] %.2f fps (%u flips)%c",
+            pb_report_printf(&report, "[GPU] %.2f fps (%u flips)%c",
                     (s_gpu.flips - last_flips) * 1000.0 / (now - last_ms),
                     s_gpu.flips, 10);
         last_flips = s_gpu.flips;
         last_ms = now;
     }
-    flip_hold_report();
-    fprintf(stderr, "[GPU] flip %u surface 0x%08X format 0x%X pitch %u clip %ux%u+%u+%u"
+    flip_hold_report(&report);
+    pb_report_printf(&report, "[GPU] flip %u surface 0x%08X format 0x%X pitch %u clip %ux%u+%u+%u"
                     " clears %u | %u unhandled methods (%d distinct)\n",
             s_gpu.flips, s_gpu.color_offset, s_gpu.format, s_gpu.pitch, s_gpu.clip_w, s_gpu.clip_h,
             s_gpu.clip_x, s_gpu.clip_y, s_gpu.clears,
             s_gpu.unhandled_total, s_unhandled_count);
-    fprintf(stderr, "[GPU] draws %u (%u with coordinates), %u indices;"
+    pb_report_printf(&report, "[GPU] draws %u (%u with coordinates), %u indices;"
                     " x %.1f..%.1f  y %.1f..%.1f\n",
             s_gpu.draws, s_gpu.nonzero_draws, s_gpu.verts,
             s_gpu.min_x, s_gpu.max_x, s_gpu.min_y, s_gpu.max_y);
     /* One picture per report rather than per clear: a title clears hundreds of
      * times a second and nobody wants that many files. */
-    if (!s_flip_dumping)
+    if (!s_flip_dumping && getenv("RECOMP_FB_DUMP")) {
+        pb_report_write(&report);
         dump_surface_bmp();
+    }
 
     /* Drawn and skipped separately: "nothing appeared" and "every batch needed
      * a vertex program we do not run" look identical on screen, and only one
      * of them means the rasteriser is broken. */
-    fprintf(stderr, "[GPU] brightest pixel written 0x%08X\n", s_gpu.pixel_max);
-    fprintf(stderr, "[GPU] %llu pixels written; draw surface 0x%08X"
+    pb_report_printf(&report, "[GPU] brightest pixel written 0x%08X\n", s_gpu.pixel_max);
+    pb_report_printf(&report, "[GPU] %llu pixels written; draw surface 0x%08X"
                     " -> 0x%08X, clear surface 0x%08X -> 0x%08X\n",
             (unsigned long long)s_gpu.pixels, s_gpu.drawn_offset,
             dma_resolve(s_gpu.drawn_offset), s_gpu.color_offset,
             dma_resolve(s_gpu.color_offset));
-    fprintf(stderr, "[GPU] rasterised %u triangles; %u batches skipped as not"
+    pb_report_printf(&report, "[GPU] rasterised %u triangles; %u batches skipped as not"
                     " screen-space, %u triangles fully off-surface\n",
             s_gpu.tris_drawn, s_gpu.batches_untransformed,
             s_gpu.tris_skipped_offscreen);
-    fprintf(stderr, "[GPU] vertex programs: %u batches, %u vertices;"
+    pb_report_printf(&report, "[GPU] vertex programs: %u batches, %u vertices;"
                     " %u triangles dropped behind the eye\n",
             s_gpu.batches_program, s_gpu.verts_program, s_gpu.tris_behind);
     if (s_gpu.batches_ffp)
-        fprintf(stderr, "[GPU] fixed-function transform: %u batches\n",
+        pb_report_printf(&report, "[GPU] fixed-function transform: %u batches\n",
                 s_gpu.batches_ffp);
-    fprintf(stderr, "[GPU]   of the rest: %u degenerate/NaN, %u off-surface,"
+    pb_report_printf(&report, "[GPU]   of the rest: %u degenerate/NaN, %u off-surface,"
                     " %u drawn; pixels %llu written, %llu depth-failed;"
                     " x %.0f..%.0f y %.0f..%.0f z %g..%g\n",
             s_gpu.xf_degenerate, s_gpu.xf_offscreen, s_gpu.xf_drawn,
@@ -6623,27 +6668,27 @@ void nv2a_pb_exec_report(void)
             s_gpu.xf_min[0], s_gpu.xf_max[0], s_gpu.xf_min[1], s_gpu.xf_max[1],
             s_gpu.xf_min[2], s_gpu.xf_max[2]);
     {
-        fprintf(stderr, "[GPU]   blend pairs (src/dst):");
+        pb_report_printf(&report, "[GPU]   blend pairs (src/dst):");
         for (j = 0; j < s_gpu.blend_npairs; j++)
-            fprintf(stderr, " %X/%X", s_gpu.blend_pairs[j] >> 16,
+            pb_report_printf(&report, " %X/%X", s_gpu.blend_pairs[j] >> 16,
                     s_gpu.blend_pairs[j] & 0xFFFF);
-        fputc(10, stderr);
-        fprintf(stderr, "[GPU]   program attribute formats (slot:type/size):");
+        pb_report_printf(&report, "\n");
+        pb_report_printf(&report, "[GPU]   program attribute formats (slot:type/size):");
         for (j = 0; j < s_gpu.xf_nfmt; j++)
-            fprintf(stderr, " v%u:%u/%u", s_gpu.xf_fmt[j] >> 8,
+            pb_report_printf(&report, " v%u:%u/%u", s_gpu.xf_fmt[j] >> 8,
                     s_gpu.xf_fmt[j] & 15, (s_gpu.xf_fmt[j] >> 4) & 15);
-        fprintf(stderr, "\n");
+        pb_report_printf(&report, "\n");
     }
 
     /* And of the batches that did rasterise, how many sampled anything. A menu
      * that draws its background from one texture and its text from another
      * shows both as flat colour if either half is missing, so the split is
      * what says which half. */
-    fprintf(stderr, "[GPU] batches: %u textured, %u with no texcoords,"
+    pb_report_printf(&report, "[GPU] batches: %u textured, %u with no texcoords,"
                     " %u with texcoords but no usable stage\n",
             s_gpu.batches_textured, s_gpu.batches_no_uv, s_gpu.batches_no_tex);
     for (i = 0; i < s_tex_use_count; i++)
-        fprintf(stderr, "  [TEXUSE] 0x%08X %ux%u fmt 0x%02X%s: %u batches\n",
+        pb_report_printf(&report, "  [TEXUSE] 0x%08X %ux%u fmt 0x%02X%s: %u batches\n",
                 s_tex_use[i].offset, s_tex_use[i].width, s_tex_use[i].height,
                 s_tex_use[i].color,
                 d3d8_format_dxt_block_bytes(s_tex_use[i].color) ? " dxt"
@@ -6654,7 +6699,7 @@ void nv2a_pb_exec_report(void)
         uint32_t k;
         for (k = 0; k < sizeof s_tex_set / sizeof s_tex_set[0]; k++)
             if (s_tex_set[k])
-                fprintf(stderr, "  [TEX] 0x%04X = 0x%08X\n",
+                pb_report_printf(&report, "  [TEX] 0x%04X = 0x%08X\n",
                         (unsigned)(NV_TEX_FIRST + k * 4), s_tex_reg[k]);
     }
 
@@ -6686,7 +6731,7 @@ void nv2a_pb_exec_report(void)
              * is using. */
             union { uint32_t u; float f; } v;
             v.u = s_unhandled[i].last_param;
-            fprintf(stderr, "  [GPU]   0x%04X x%-8u last=0x%08X (%.4f)\n",
+            pb_report_printf(&report, "  [GPU]   0x%04X x%-8u last=0x%08X (%.4f)\n",
                     s_unhandled[i].method, s_unhandled[i].count,
                     v.u, v.f);
         }
@@ -6694,5 +6739,6 @@ void nv2a_pb_exec_report(void)
     }
     for (i = 0; i < s_unhandled_count; i++)       /* the sort moved them */
         s_unhandled_slot[(s_unhandled[i].method & 0x1FFC) / 4] = (uint16_t)(i + 1);
+    pb_report_write(&report);
     fflush(stderr);
 }
