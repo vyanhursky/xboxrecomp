@@ -94,6 +94,12 @@ void d3d8_present_set_aspect(int keep, unsigned num, unsigned den);
  * would land on an uneven number of refreshes). 0 never waits. -1 leaves the
  * choice to RECOMP_PRESENT_VSYNC, which waits one refresh. */
 void d3d8_present_set_vsync(int vsync);
+/* Request a VRR-capable swap chain before device creation. High-refresh
+ * presentation can then bypass the normal display interval per scene. */
+void d3d8_present_request_vrr(void);
+void d3d8_present_set_high_refresh(int enabled);
+int d3d8_present_high_refresh(void);
+unsigned d3d8_present_swap_chain_flags(void);
 
 /* 1 while presents are being paced on the display, which makes the display
  * the title's frame clock. A host whose title is otherwise paced by a timer
