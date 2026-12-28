@@ -33,6 +33,7 @@ void *recomp_lookup_manual(unsigned long address) { (void)address; abort(); }
 /* ---- fake device: every xa2_* symbol, so apu_xaudio2.o is not linked ---- */
 static int dev_inits, dev_shutdowns, dev_open;
 int  xa2_init(void)            { dev_inits++; dev_open = 1; return 1; }
+int  xa2_output_channels(void) { return dev_open ? 2 : 0; }
 void xa2_shutdown(void)        { dev_shutdowns++; dev_open = 0; }
 int  xa2_is_active(void)       { return dev_open; }
 int  xa2_get_buffer_size(void) { return 512; }
