@@ -1113,15 +1113,16 @@ static w32_object *obj_alloc(w32_kind kind)
     return o;
 }
 
-static void obj_release(w32_object *o)
+static BOOL obj_release(w32_object *o)
 {
     if (InterlockedDecrement(&o->refcount) > 0)
-        return;
+        return TRUE;
+    BOOL closed = TRUE;
     if (o->kind == K_FILE) {
-        if (o->fd >= 0) close(o->fd);
+        if (o->fd >= 0) closed = close(o->fd) == 0;
         free(o->file_path);
     } else if (o->kind == K_FILEMAP) {
-        if (o->fd >= 0) close(o->fd);
+        if (o->fd >= 0) closed = close(o->fd) == 0;
     } else if (o->kind == K_WAITABLE_TIMER) {
         /* Waitable timers: no special cleanup needed */
     }
@@ -1129,6 +1130,7 @@ static void obj_release(w32_object *o)
     pthread_cond_destroy(&o->cond);
     pthread_cond_destroy(&o->gate);
     free(o);
+    return closed;
 }
 
 /* ---- fd-backed file handle (for the file-I/O HLE) -------------------- */
@@ -1169,8 +1171,7 @@ BOOL CloseHandle(HANDLE h)
     if (!h || h == PSEUDO_CURRENT_THREAD || h == PSEUDO_CURRENT_PROCESS ||
         h == INVALID_HANDLE_VALUE)
         return TRUE;
-    obj_release((w32_object *)h);
-    return TRUE;
+    return obj_release((w32_object *)h);
 }
 
 BOOL DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc, PHANDLE dst,
