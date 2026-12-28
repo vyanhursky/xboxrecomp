@@ -611,9 +611,7 @@ void mcpx_apu_monitor_init(MCPXAPUState *d, Error **errp)
     /* Try XAudio2 first (lower latency). The diagnostic capture can take
      * the six speaker bins even when the local device plays stereo. */
     int backend_active = xa2_init();
-#ifdef _WIN32
     d->monitor.surround_output = xa2_output_channels() == APU_SURROUND_CHANNELS;
-#endif
     {
         const char *wav = getenv("RECOMP_AUDIO_WAV");
         const char *secs = getenv("RECOMP_AUDIO_WAV_SECS");

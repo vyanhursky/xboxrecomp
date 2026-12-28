@@ -161,6 +161,11 @@ int xa2_is_active(void)
     return g_initialized;
 }
 
+int xa2_output_channels(void)
+{
+    return g_initialized ? SDLA_CHANNELS : 0;
+}
+
 /* Hand one EP period to the queue. SDL copies the samples, so the caller's
  * buffer is free on return. Nothing is ever refused by depth: the queue is
  * unbounded and pacing by queue depth holds it at the marks. */

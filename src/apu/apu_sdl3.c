@@ -4,7 +4,7 @@
  * apu_sdl2.c's xa2_* contract on SDL3, for a port whose window, input and
  * Vulkan surface are SDL3: a process cannot hold SDL2 and SDL3 at once (both
  * own the platform's audio and video state, and they export the same symbol
- * names). The APU frame thread hands over one EP period (256 stereo frames)
+ * names). The APU frame thread hands over one EP period (256 PCM frames)
  * at a time and the device queue paces it (mcpx_apu_pace_step reads
  * xa2_queued_samples), exactly as with SDL2. SDL3's audio stream is the
  * queue: SDL_PutAudioStreamData pushes, the device thread pulls one device
@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "apu_xaudio2.h"
+#include "apu_output.h"
 
 #if !defined(_WIN32)
 
@@ -33,8 +34,7 @@
 #include <time.h>
 
 #define SDLA_SAMPLE_RATE   48000
-#define SDLA_CHANNELS      2
-#define SDLA_FRAME_BYTES   ((int)(SDLA_CHANNELS * sizeof(int16_t)))
+#define SDLA_STEREO_CHANNELS 2
 #define SDLA_BUF_SAMPLES_DEFAULT 512
 #define SDLA_NUM_BUFS_DEFAULT    4
 #define SDLA_BUF_SAMPLES_MIN     128
@@ -43,6 +43,7 @@
 #define SDLA_NUM_BUFS_MAX        8
 
 static SDL_AudioStream *g_stream;
+static int       g_channels = SDLA_STEREO_CHANNELS;
 static int       g_buf_samples = SDLA_BUF_SAMPLES_DEFAULT;
 static int       g_num_bufs    = SDLA_NUM_BUFS_DEFAULT;
 static int       g_initialized;
@@ -71,9 +72,46 @@ static int64_t now_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static SDL_AudioStream *open_playback(int channels)
+{
+    const SDL_AudioSpec spec = { SDL_AUDIO_S16, channels, SDLA_SAMPLE_RATE };
+    const int surround = channels == APU_SURROUND_CHANNELS;
+    SDL_AudioSpec device;
+
+    /* Check the default device before opening. SDL accepts a six-channel
+     * stream on a stereo endpoint and would silently downmix it. */
+    if (surround) {
+        if (!SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device, NULL))
+            return NULL;
+        if (device.channels != channels) {
+            SDL_SetError("default device reports %d channels", device.channels);
+            return NULL;
+        }
+    }
+    SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                                                       &spec, NULL, NULL);
+    if (!stream)
+        return NULL;
+    if (surround) {
+        if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &device, NULL)) {
+            SDL_DestroyAudioStream(stream);
+            return NULL;
+        }
+        if (device.channels != channels) {
+            SDL_DestroyAudioStream(stream);
+            SDL_SetError("opened device reports %d channels", device.channels);
+            return NULL;
+        }
+    }
+    if (!SDL_ResumeAudioStreamDevice(stream)) {
+        SDL_DestroyAudioStream(stream);
+        return NULL;
+    }
+    return stream;
+}
+
 int xa2_init(void)
 {
-    SDL_AudioSpec spec;
     const char *e, *driver;
     char frames[16];
     int granted = 0;
@@ -102,15 +140,19 @@ int xa2_init(void)
         g_audio_opened = 1;
     }
 
-    /* No format changes allowed: the mixer's 48 kHz s16 stereo is what the
-     * stream takes, and SDL converts for the device if it has to. No
-     * callback: a push queue, as SDL_QueueAudio was. */
-    SDL_zero(spec);
-    spec.freq     = SDLA_SAMPLE_RATE;
-    spec.format   = SDL_AUDIO_S16;
-    spec.channels = SDLA_CHANNELS;
-    g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec,
-                                         NULL, NULL);
+    /* The mixbins already use SDL's 5.1 order (FL FR FC LFE BL BR). SDL
+     * maps that order to the device and converts the rate and sample type. */
+    e = getenv("RECOMP_AUDIO_OUTPUT");
+    g_channels = SDLA_STEREO_CHANNELS;
+    if (e && !strcmp(e, "5.1")) {
+        g_stream = open_playback(APU_SURROUND_CHANNELS);
+        if (g_stream)
+            g_channels = APU_SURROUND_CHANNELS;
+        else
+            fprintf(stderr, "[SDL3] 5.1 unavailable (%s), using stereo\n", SDL_GetError());
+    }
+    if (!g_stream)
+        g_stream = open_playback(SDLA_STEREO_CHANNELS);
     if (!g_stream) {
         fprintf(stderr, "[SDL3] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
         if (g_audio_opened) { SDL_QuitSubSystem(SDL_INIT_AUDIO); g_audio_opened = 0; }
@@ -135,11 +177,10 @@ int xa2_init(void)
     g_samples_queued = 0;
     g_dry = 0;
     g_initialized = 1;
-    SDL_ResumeAudioStreamDevice(g_stream);
-
     driver = SDL_GetCurrentAudioDriver();
-    fprintf(stderr, "[SDL3] audio initialized: driver %s (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
-            driver ? driver : "?", SDLA_SAMPLE_RATE, g_num_bufs, g_buf_samples,
+    fprintf(stderr, "[SDL3] audio initialized: driver %s (%d Hz %s 16-bit, %d x %d-sample buffers, %.1f ms queued max)%s\n",
+            driver ? driver : "?", SDLA_SAMPLE_RATE,
+            g_channels == APU_SURROUND_CHANNELS ? "5.1 PCM" : "stereo", g_num_bufs, g_buf_samples,
             1000.0 * g_num_bufs * g_buf_samples / SDLA_SAMPLE_RATE,
             driver && !strcmp(driver, "dummy") ? " [silent: no device output]" : "");
     return 1;
@@ -168,12 +209,17 @@ int xa2_is_active(void)
     return g_initialized;
 }
 
+int xa2_output_channels(void)
+{
+    return g_initialized ? g_channels : 0;
+}
+
 /* Hand one EP period to the queue. SDL copies the samples. Nothing is
  * refused by depth: pacing by queue depth holds the queue at the marks. */
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
     if (!g_initialized || !g_stream || num_samples <= 0) return 0;
-    if (!SDL_PutAudioStreamData(g_stream, samples, num_samples * SDLA_FRAME_BYTES)) {
+    if (!SDL_PutAudioStreamData(g_stream, samples, num_samples * g_channels * (int)sizeof(*samples))) {
         fprintf(stderr, "[SDL3] SDL_PutAudioStreamData failed: %s\n", SDL_GetError());
         return 0;
     }
@@ -216,7 +262,7 @@ int xa2_queued_samples(void)
     } else {
         g_dry = 0;
     }
-    return bytes / SDLA_FRAME_BYTES;
+    return bytes / (g_channels * (int)sizeof(int16_t));
 }
 
 void xa2_expect_drain(void)
@@ -238,7 +284,7 @@ uint64_t xa2_samples_played(void)
 
     if (!g_initialized || !g_stream) return 0;
     bytes = SDL_GetAudioStreamQueued(g_stream);
-    queued = bytes > 0 ? (uint64_t)(bytes / SDLA_FRAME_BYTES) : 0;
+    queued = bytes > 0 ? (uint64_t)(bytes / (g_channels * (int)sizeof(int16_t))) : 0;
     return g_samples_queued > queued ? g_samples_queued - queued : 0;
 }
 

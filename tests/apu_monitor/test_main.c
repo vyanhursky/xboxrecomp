@@ -36,6 +36,7 @@ static uint64_t dev_tail, dev_head; /* samples submitted / consumed         */
 static int      dev_seq_errors;
 
 int  xa2_init(void)          { return 1; }
+int  xa2_output_channels(void) { return 2; }
 void xa2_shutdown(void)      {}
 int  xa2_is_active(void)     { return 1; }
 int  xa2_get_buffer_size(void) { return 512; }

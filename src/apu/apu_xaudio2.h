@@ -7,9 +7,11 @@
 #include <stdint.h>
 
 /* The device backend behind these functions: XAudio2 on Windows
- * (apu_xaudio2.c), SDL2 on POSIX hosts (apu_sdl2.c). Same contract. */
+ * (apu_xaudio2.c), SDL2 or SDL3 on POSIX hosts. Same contract. */
 #if defined(_WIN32)
 #define XA2_BACKEND_NAME "XAudio2"
+#elif defined(XBOXRECOMP_HAVE_SDL3)
+#define XA2_BACKEND_NAME "SDL3"
 #else
 #define XA2_BACKEND_NAME "SDL2"
 #endif
@@ -23,10 +25,8 @@ void xa2_shutdown(void);
 /* Returns 1 if XAudio2 is active. */
 int xa2_is_active(void);
 
-#if defined(_WIN32)
 /* Negotiated interleaved PCM channel count, or 0 when inactive. */
 int xa2_output_channels(void);
-#endif
 
 /* Submit interleaved 16-bit PCM frames. Returns 1 if accepted. */
 int xa2_submit_samples(const int16_t *samples, int num_samples);
